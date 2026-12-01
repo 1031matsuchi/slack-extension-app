@@ -175,9 +175,9 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
   });
 
-  it('should post calendar selection buttons when multiple calendars exist', async () => {
+  it('should post calendar selection buttons when multiple calendars exist and none is the default', async () => {
     const calendars = [
-      { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: true },
+      { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: false },
       { googleCalendarId: 'cal-b@group.calendar.google.com', label: '部活', isDefault: false },
     ];
     const deps = baseDeps({ getCalendarsFn: mock.fn(async () => calendars) });
@@ -192,6 +192,23 @@ describe('message-calendar-bot registration service', () => {
     const payload = parseActionValue(posted.blocks[1].elements[1].value);
     assert.strictEqual(payload.calendarId, 'cal-b@group.calendar.google.com');
     assert.strictEqual(payload.event.title, '架空テスト会議');
+  });
+
+  it('should auto-register to the workspace default calendar when multiple calendars exist', async () => {
+    const calendars = [
+      { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: true },
+      { googleCalendarId: 'cal-b@group.calendar.google.com', label: '部活', isDefault: false },
+    ];
+    const deps = baseDeps({ getCalendarsFn: mock.fn(async () => calendars) });
+
+    const result = await handleReactionAdded(baseEventArgs(), deps);
+
+    // ワークスペースの既定があれば選ばずにそこへ自動登録される（選択ボタンは出ない）
+    assert.strictEqual(result.outcome, 'registered');
+    assert.strictEqual(
+      deps.insertEventFn.mock.calls[0].arguments[2].googleCalendarId,
+      'cal-a@group.calendar.google.com',
+    );
   });
 
   it('should guide setup when no calendar is configured', async () => {

@@ -78,7 +78,7 @@
 | **`WorkspaceCalendarConfig`**<br>(`workspace_calendar_configs`) | `id` (PK), `workspaceId` (Unique), `googleCalendarId`, `reminderChannelId`, `updatedByUserId`, `createdAt`, `updatedAt` | ワークスペース単位の連携先 Google カレンダー ID とリマインド／外部通知先チャンネル ID を保持 |
 
 ### 5.2 追加済みモデル（マイグレーション `20261127120000_message_calendar_bot` 適用対象）
-- **`WorkspaceCalendar`** (`workspace_calendars`): `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け。`workspaceId` + `googleCalendarId` で一意、`label`（選択ボタン表示名）、`isDefault` を持つ。行が無い場合は既存 `WorkspaceCalendarConfig` の単一カレンダーを既定として使う。
+- **`WorkspaceCalendar`** (`workspace_calendars`): `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け。`workspaceId` + `googleCalendarId` で一意、`label`（選択ボタン表示名）、`isDefault` を持つ。`isDefault` はそのワークスペースの既定カレンダーで、📅 リアクション時に選ばずに自動登録される（既定は1件だけ）。共有カレンダーが1件も無い場合は登録できず、旧単一カレンダー設定へのフォールバックは無い（2026-12-01 に廃止）。
 - **`CalendarEventRegistration`** (`calendar_event_registrations`): Bot 経由で登録した予定の記録。`workspaceId` + `channelId` + `messageTs` で重複判定し、`googleEventId` / `googleCalendarId` / `registrantUserId` / `status`（`registered` / `deleted`）を持つ。削除後に再登録できるよう、有効な登録だけを重複とみなす。
 
 ### 5.2.1 廃止済みモデル（マイグレーション `20261201110000_remove_user_calendars` で削除）

@@ -131,6 +131,33 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].trigger_id, 'TRIG_1');
   });
 
+  it('should open the shared-calendar add modal from ACTION_OPEN_SETTINGS when includeSharedCalendars is true', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      { getWorkspaceCalendarConfig: mock.fn(async () => null) },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_OPEN_SETTINGS);
+    await handler({
+      ack: ackMock,
+      body: { trigger_id: 'TRIG_1', team: { id: 'W2' } },
+      context: { teamId: 'W2' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    // 旧単一設定のモーダルではなく、共有カレンダー追加モーダルが開く
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
+    const opened = fakeClient.views.open.mock.calls[0].arguments[0].view;
+    assert.strictEqual(opened.callback_id, VIEW_SHARED_CALENDAR_MODAL);
+    assert.strictEqual(opened.title.text, '共有カレンダーを追加');
+  });
+
   it('should ack, save config, and refresh Home view on modal submit', async () => {
     const app = createMockApp();
     const ackMock = mock.fn(async () => {});
@@ -270,6 +297,52 @@ describe('slack-setup-ui', () => {
     assert(serialized.includes('★既定'));
     assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
     assert(serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
+  });
+
+  it('should hide the legacy calendar status and settings button when includeSharedCalendars is true', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'legacy@group.calendar.google.com' },
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+      includeSharedCalendars: true,
+      sharedCalendars: [{ googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true }],
+    });
+
+    const serialized = JSON.stringify(view);
+    // 旧単一カレンダー設定は共有カレンダー一本化のため表示しない（フォールバックに見えて紛らわしいため）
+    assert(!serialized.includes('連携中の Google カレンダーID'));
+    assert(!serialized.includes('legacy@group.calendar.google.com'));
+    assert(!serialized.includes(ACTION_OPEN_SETTINGS));
+    // 共有カレンダー欄は表示される
+    assert(serialized.includes('共有カレンダー'));
+    assert(serialized.includes('shared@group.calendar.google.com'));
+  });
+
+  it('should show the default auto-registration hint when a default shared calendar exists', () => {
+    const withDefault = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: true,
+      sharedCalendars: [
+        { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        { googleCalendarId: 'club@group.calendar.google.com', label: '部活', isDefault: false },
+      ],
+    });
+    assert(JSON.stringify(withDefault).includes('自動で登録されます'));
+
+    const withoutDefault = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: true,
+      sharedCalendars: [
+        { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: false },
+        { googleCalendarId: 'club@group.calendar.google.com', label: '部活', isDefault: false },
+      ],
+    });
+    assert(JSON.stringify(withoutDefault).includes('選べます'));
   });
 
   it('should show only the add button when no shared calendar is registered', () => {

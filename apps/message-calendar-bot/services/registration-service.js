@@ -521,11 +521,14 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       return { outcome: 'no-calendar' };
     }
 
-    // 5. カレンダーが1件なら似た予定の確認を経て登録、複数ある場合はスレッドで選択ボタンを出す
-    if (calendars.length === 1) {
+    // 5. 登録先が1件に決まる場合（カレンダー1件、またはワークスペースの既定カレンダーがある場合）は
+    //    似た予定の確認を経て登録し、複数あり既定が無ければスレッドで選択ボタンを出す
+    //    既定はワークスペースごとに Home の共有カレンダー欄で設定する（委員会用・学年全体用などの使い分け用）
+    const targetCalendar = calendars.length === 1 ? calendars[0] : (calendars.find((cal) => cal.isDefault) ?? null);
+    if (targetCalendar) {
       const similarStartedAt = startTimer();
       const similar = await findSimilarEventsSafe(
-        { workspaceId, event: extracted, calendar: calendars[0], logger },
+        { workspaceId, event: extracted, calendar: targetCalendar, logger },
         deps,
       );
       logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
@@ -540,7 +543,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
             messageTs,
             reactorUserId,
             event: extracted,
-            calendarId: calendars[0].googleCalendarId,
+            calendarId: targetCalendar.googleCalendarId,
             similarEventIds: similar.map((item) => item.id),
           }),
         });
@@ -548,7 +551,16 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       }
       const registerStartedAt = startTimer();
       const result = await registerToCalendar(
-        { workspaceId, channelId, messageTs, reactorUserId, event: extracted, calendar: calendars[0], client, logger },
+        {
+          workspaceId,
+          channelId,
+          messageTs,
+          reactorUserId,
+          event: extracted,
+          calendar: targetCalendar,
+          client,
+          logger,
+        },
         deps,
       );
       logger?.debug?.(
