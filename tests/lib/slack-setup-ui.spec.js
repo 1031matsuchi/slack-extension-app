@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, it, mock } from 'node:test';
 import {
   ACTION_CHECK_TODAY,
+  ACTION_OPEN_MY_CALENDAR,
   ACTION_OPEN_SETTINGS,
+  ACTION_REMOVE_MY_CALENDAR,
   buildAppHomeView,
+  buildMyCalendarModal,
   buildSettingsModal,
   registerSetupUiListeners,
   sendWelcomeSetupDm,
+  VIEW_MY_CALENDAR_MODAL,
   VIEW_SETTINGS_MODAL,
 } from '../../lib/slack-setup-ui.js';
 
@@ -192,6 +196,344 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(ackMock.mock.callCount(), 1);
     assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
     assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('全体会議'));
+  });
+
+  it('should build App Home view with a my-calendar section when includeMyCalendar is true', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'shared@group.calendar.google.com' },
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+      includeMyCalendar: true,
+      myCalendar: { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー' },
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(serialized.includes('あなたのカレンダー'));
+    assert(serialized.includes('mine@group.calendar.google.com'));
+    assert(serialized.includes('マイカレンダー'));
+    assert(serialized.includes(ACTION_OPEN_MY_CALENDAR));
+    assert(serialized.includes(ACTION_REMOVE_MY_CALENDAR));
+  });
+
+  it('should show only the register button when no my-calendar is set', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'shared@group.calendar.google.com' },
+      includeMyCalendar: true,
+      myCalendar: null,
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(serialized.includes('未設定'));
+    assert(serialized.includes(ACTION_OPEN_MY_CALENDAR));
+    assert(!serialized.includes(ACTION_REMOVE_MY_CALENDAR));
+  });
+
+  it('should hide the my-calendar section when includeMyCalendar is false', () => {
+    const view = buildAppHomeView({
+      appName: 'calendar-reminder-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'shared@group.calendar.google.com' },
+      includeMyCalendar: false,
+      myCalendar: { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー' },
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(!serialized.includes('あなたのカレンダー'));
+    assert(!serialized.includes(ACTION_OPEN_MY_CALENDAR));
+  });
+
+  it('should build my-calendar modal with current values as initial values', () => {
+    const modal = buildMyCalendarModal({
+      myCalendar: { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー' },
+    });
+
+    assert.strictEqual(modal.callback_id, VIEW_MY_CALENDAR_MODAL);
+    assert.strictEqual(modal.blocks.length, 2);
+    assert.strictEqual(modal.blocks[0].element.initial_value, 'mine@group.calendar.google.com');
+    assert.strictEqual(modal.blocks[1].element.initial_value, 'マイカレンダー');
+  });
+
+  it('should publish Home view with the user personal calendar on app_home_opened', async () => {
+    const app = createMockApp();
+    const getConfigMock = mock.fn(async () => ({ googleCalendarId: 'shared@group.calendar.google.com' }));
+    const getUserCalendarMock = mock.fn(async () => ({
+      googleCalendarId: 'mine@group.calendar.google.com',
+      label: 'マイカレンダー',
+      isDefault: true,
+    }));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        getWorkspaceCalendarConfig: getConfigMock,
+        getUserCalendar: getUserCalendarMock,
+        env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@example.com' },
+      },
+    );
+
+    const handler = app.handlers.events.get('app_home_opened');
+    await handler({
+      event: { tab: 'home', user: 'U1' },
+      context: { teamId: 'W1' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.deepEqual(getUserCalendarMock.mock.calls[0].arguments, ['W1', 'U1']);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+    const published = fakeClient.views.publish.mock.calls[0].arguments[0].view;
+    assert(JSON.stringify(published).includes('mine@group.calendar.google.com'));
+  });
+
+  it('should ack and open my-calendar modal on ACTION_OPEN_MY_CALENDAR', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const getUserCalendarMock = mock.fn(async () => ({
+      googleCalendarId: 'mine@group.calendar.google.com',
+      label: 'マイカレンダー',
+      isDefault: true,
+    }));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      { getUserCalendar: getUserCalendarMock },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_OPEN_MY_CALENDAR);
+    await handler({
+      ack: ackMock,
+      body: { trigger_id: 'TRIG_MY', team: { id: 'W2' }, user: { id: 'U2' } },
+      context: { teamId: 'W2' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
+    const opened = fakeClient.views.open.mock.calls[0].arguments[0].view;
+    assert.strictEqual(opened.callback_id, VIEW_MY_CALENDAR_MODAL);
+    assert(JSON.stringify(opened).includes('mine@group.calendar.google.com'));
+  });
+
+  it('should validate access, save my-calendar, and refresh Home view on modal submit', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const fetchInfoMock = mock.fn(async () => ({
+      id: 'mine@group.calendar.google.com',
+      summary: 'マイカレンダー',
+      timeZone: 'Asia/Tokyo',
+    }));
+    const findByCalendarIdMock = mock.fn(async () => null);
+    const upsertMock = mock.fn(async () => ({}));
+    const getConfigMock = mock.fn(async () => ({ googleCalendarId: 'shared@group.calendar.google.com' }));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        fetchCalendarInfo: fetchInfoMock,
+        findUserCalendarByCalendarId: findByCalendarIdMock,
+        upsertUserCalendar: upsertMock,
+        getWorkspaceCalendarConfig: getConfigMock,
+        getUserCalendar: mock.fn(async () => null),
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_MY_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        state: {
+          values: {
+            my_calendar_id_block: { my_calendar_id_input: { value: 'mine@group.calendar.google.com' } },
+            my_calendar_label_block: { my_calendar_label_input: { value: 'マイカレンダー' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(fetchInfoMock.mock.callCount(), 1);
+    assert.strictEqual(fetchInfoMock.mock.calls[0].arguments[0], 'mine@group.calendar.google.com');
+    assert.strictEqual(upsertMock.mock.callCount(), 1);
+    assert.deepEqual(upsertMock.mock.calls[0].arguments, [
+      'W3',
+      'U3',
+      { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー' },
+    ]);
+    // エラー無しの通常 ack（response_action なし）
+    assert.deepEqual(ackMock.mock.calls[0].arguments, []);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
+  });
+
+  it('should show a modal error and not save when the calendar is not accessible', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const fetchInfoMock = mock.fn(async () => {
+      throw new Error('Google カレンダーへアクセスできません。');
+    });
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        fetchCalendarInfo: fetchInfoMock,
+        findUserCalendarByCalendarId: mock.fn(async () => null),
+        upsertUserCalendar: upsertMock,
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_MY_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        state: {
+          values: {
+            my_calendar_id_block: { my_calendar_id_input: { value: 'nope@group.calendar.google.com' } },
+            my_calendar_label_block: { my_calendar_label_input: { value: '' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.deepEqual(ackMock.mock.calls[0].arguments[0], {
+      response_action: 'errors',
+      errors: { my_calendar_id_block: 'Google カレンダーへアクセスできません。' },
+    });
+    assert.strictEqual(upsertMock.mock.callCount(), 0);
+  });
+
+  it('should reject a calendar already registered by another user', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        fetchCalendarInfo: mock.fn(async () => ({ id: 'taken@group.calendar.google.com' })),
+        findUserCalendarByCalendarId: mock.fn(async () => ({ userId: 'U_OTHER' })),
+        upsertUserCalendar: upsertMock,
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_MY_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        state: {
+          values: {
+            my_calendar_id_block: { my_calendar_id_input: { value: 'taken@group.calendar.google.com' } },
+            my_calendar_label_block: { my_calendar_label_input: { value: '' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.strictEqual(ackMock.mock.calls[0].arguments[0].response_action, 'errors');
+    assert(ackMock.mock.calls[0].arguments[0].errors.my_calendar_id_block.includes('他のユーザーが登録済み'));
+    assert.strictEqual(upsertMock.mock.callCount(), 0);
+  });
+
+  it('should log error when my-calendar save fails after ack', async () => {
+    const app = createMockApp();
+    const saveError = new Error('DB down');
+    const upsertMock = mock.fn(async () => {
+      throw saveError;
+    });
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        fetchCalendarInfo: mock.fn(async () => ({ id: 'mine@group.calendar.google.com' })),
+        findUserCalendarByCalendarId: mock.fn(async () => null),
+        upsertUserCalendar: upsertMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getUserCalendar: mock.fn(async () => null),
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_MY_CALENDAR_MODAL);
+    await handler({
+      ack: mock.fn(async () => {}),
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        state: {
+          values: {
+            my_calendar_id_block: { my_calendar_id_input: { value: 'mine@group.calendar.google.com' } },
+            my_calendar_label_block: { my_calendar_label_input: { value: '' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.calls[0].arguments[0], saveError);
+    // 保存失敗はモーダルが閉じた後なので、ユーザーへ DM で知らせること
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('保存に失敗しました'));
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('DB down'));
+  });
+
+  it('should remove my-calendar, refresh Home view, and DM the user on ACTION_REMOVE_MY_CALENDAR', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const deleteMock = mock.fn(async () => 1);
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeMyCalendar: true },
+      {
+        deleteUserCalendar: deleteMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => ({ googleCalendarId: 'shared@group.calendar.google.com' })),
+        getUserCalendar: mock.fn(async () => null),
+        env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@example.com' },
+      },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_REMOVE_MY_CALENDAR);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W4' }, user: { id: 'U4' } },
+      context: { teamId: 'W4' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.deepEqual(deleteMock.mock.calls[0].arguments, ['W4', 'U4']);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('登録を解除しました'));
   });
 
   it('should log error when action handler throws exception', async () => {

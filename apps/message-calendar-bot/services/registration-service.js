@@ -1,4 +1,4 @@
-import { deleteEvent, findSimilarEvents, getWorkspaceCalendars, insertEvent } from '../../../lib/google-calendar.js';
+import { deleteEvent, findSimilarEvents, getRegistrationCalendars, insertEvent } from '../../../lib/google-calendar.js';
 import { prisma } from '../../../lib/prisma.js';
 import { extractEventFromText, extractMessageText, formatEventSummary } from './event-extraction.js';
 
@@ -26,6 +26,22 @@ export const ACTION_CANCEL_REGISTRATION = 'cancel_similar_registration';
 // 同一メッセージへの同時リアクションで二重登録しないよう、処理中のキーをプロセス内で保持する
 // キー: `${workspaceId}:${channelId}:${messageTs}`
 const inFlightRegistrations = new Set();
+
+/**
+ * 各処理の所要時間を測るための開始時刻ヘルパー（遅い登録の原因切り分け用）
+ * logger.debug で各ステップの経過時間を出すため、Date.now() の差分で計測する
+ *
+ * @returns {number} 計測開始時刻（ミリ秒）
+ */
+const startTimer = () => Date.now();
+
+/**
+ * startTimer() で取得した開始時刻からの経過時間を返す
+ *
+ * @param {number} startedAt - startTimer() の戻り値
+ * @returns {number} 経過時間（ミリ秒）
+ */
+const elapsedMs = (startedAt) => Date.now() - startedAt;
 
 /**
  * 処理中の重複実行防止キーを組み立てる
@@ -296,12 +312,14 @@ export const registerToCalendar = async (
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
 
   // 1. Google カレンダーへ登録する
+  const insertStartedAt = startTimer();
   const googleEvent = await insertEventFn(workspaceId, event, {
     calendarClient: deps.calendarClient,
     prismaClient: db,
     env: deps.env,
     googleCalendarId: calendar.googleCalendarId,
   });
+  logger?.debug?.(`registerToCalendar: Google カレンダーへの登録 ${elapsedMs(insertStartedAt)}ms`);
   const googleEventId = googleEvent?.id;
   if (!googleEventId) {
     throw new Error('Google カレンダーへの登録結果にイベントIDが含まれていません。');
@@ -331,13 +349,14 @@ export const registerToCalendar = async (
   }
 
   // 3. 元メッセージへ ✅ を付与する（失敗しても登録自体は完了扱いとする）
-  try {
-    await client.reactions.add({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
-  } catch (error) {
-    logger?.warn?.(`✅ リアクションの付与に失敗しました: ${error.message}`);
-  }
-
-  // 4. スレッドへ削除ボタン付きの完了通知を投稿する
+  // 4. スレッドへ削除ボタン付きの完了通知を投稿する（✅ と並行して行い、待ち時間を減らす）
+  const addCheckPromise = (async () => {
+    try {
+      await client.reactions.add({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
+    } catch (error) {
+      logger?.warn?.(`✅ リアクションの付与に失敗しました: ${error.message}`);
+    }
+  })();
   const deletePayload = {
     registrationId,
     workspaceId,
@@ -348,12 +367,17 @@ export const registerToCalendar = async (
     title: event.title,
     registrantUserId: reactorUserId,
   };
-  await client.chat.postMessage({
-    channel: channelId,
-    thread_ts: messageTs,
-    text: `✅ ${formatEventSummary(event)} を「${calendar.label}」に登録しました。`,
-    blocks: buildCompletionBlocks(event, calendar, deletePayload, googleEvent?.htmlLink),
-  });
+  const finishStartedAt = startTimer();
+  await Promise.all([
+    addCheckPromise,
+    client.chat.postMessage({
+      channel: channelId,
+      thread_ts: messageTs,
+      text: `✅ ${formatEventSummary(event)} を「${calendar.label}」に登録しました。`,
+      blocks: buildCompletionBlocks(event, calendar, deletePayload, googleEvent?.htmlLink),
+    }),
+  ]);
+  logger?.debug?.(`registerToCalendar: ✅付与＋完了通知 ${elapsedMs(finishStartedAt)}ms`);
 
   return { registrationId, googleEventId, calendarId: calendar.googleCalendarId };
 };
@@ -398,8 +422,14 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
   inFlightRegistrations.add(lockKey);
 
   try {
-    // 1. 元メッセージを取得する
-    const { message, reactions } = await fetchMessageWithReactions(client, channelId, messageTs);
+    const flowStartedAt = startTimer();
+    // 1. 元メッセージを取得する（重複確認の DB 参照とは依存関係が無いため並行して行う）
+    const fetchStartedAt = startTimer();
+    const [{ message, reactions }, existing] = await Promise.all([
+      fetchMessageWithReactions(client, channelId, messageTs),
+      findActiveRegistration(db, workspaceId, channelId, messageTs),
+    ]);
+    logger?.debug?.(`reaction_added: メッセージ取得＋重複確認 ${elapsedMs(fetchStartedAt)}ms`);
     const messageText = extractMessageText(message);
     if (!messageText) {
       await postThreadReply(
@@ -413,17 +443,24 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     }
 
     // 2. 重複登録を防止する（DB の有効な登録記録、または既に付与された ✅ のどちらかがあれば処理しない）
-    const existing = await findActiveRegistration(db, workspaceId, channelId, messageTs);
     const alreadyCompleted = reactions.some((item) => item?.name === COMPLETED_REACTION);
     if (existing || alreadyCompleted) {
       return { outcome: 'duplicate' };
     }
+
+    // 登録先カレンダーは Gemini 抽出と依存関係が無いため、抽出と並行して取得を開始する
+    // 抽出が失敗して先に return しても未処理の拒否にならないよう、ここで catch を付けておく
+    const reactorUserId = event?.user;
+    const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
+    const calendarsPromise = getCalendarsFn(workspaceId, reactorUserId, db);
+    calendarsPromise.catch(() => {});
 
     // 3. Gemini で予定を抽出する（基準日はリアクションが押された日時・JST）
     const eventTsSeconds = Number(event?.event_ts);
     const referenceDate = Number.isFinite(eventTsSeconds) ? new Date(eventTsSeconds * 1000) : new Date();
     const extractEventFn = deps.extractEventFn ?? extractEventFromText;
     let extracted;
+    const extractStartedAt = startTimer();
     try {
       extracted = await extractEventFn(messageText, { referenceDate, env: deps.env });
     } catch (error) {
@@ -437,6 +474,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       );
       return { outcome: 'extraction-error', error };
     }
+    logger?.debug?.(`reaction_added: Gemini 抽出 ${elapsedMs(extractStartedAt)}ms`);
 
     // 予定として読み取れなかった場合はその旨をスレッドへ返す（無言にしない）
     if (!extracted?.hasEvent) {
@@ -450,9 +488,10 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       return { outcome: 'no-event' };
     }
 
-    // 4. 登録先カレンダーを取得する
-    const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
-    const calendars = await getCalendarsFn(workspaceId, db);
+    // 4. 登録先カレンダーを取得する（本人のマイカレンダー登録があればそれを優先し、無ければワークスペースのカレンダーを使う）
+    const calendarsStartedAt = startTimer();
+    const calendars = await calendarsPromise;
+    logger?.debug?.(`reaction_added: 登録先カレンダー取得 ${elapsedMs(calendarsStartedAt)}ms`);
     if (calendars.length === 0) {
       await postThreadReply(
         client,
@@ -465,12 +504,13 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     }
 
     // 5. カレンダーが1件なら似た予定の確認を経て登録、複数ある場合はスレッドで選択ボタンを出す
-    const reactorUserId = event?.user;
     if (calendars.length === 1) {
+      const similarStartedAt = startTimer();
       const similar = await findSimilarEventsSafe(
         { workspaceId, event: extracted, calendar: calendars[0], logger },
         deps,
       );
+      logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
       if (similar.length > 0) {
         await client.chat.postMessage({
           channel: channelId,
@@ -488,10 +528,12 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         });
         return { outcome: 'awaiting-similar-confirmation' };
       }
+      const registerStartedAt = startTimer();
       const result = await registerToCalendar(
         { workspaceId, channelId, messageTs, reactorUserId, event: extracted, calendar: calendars[0], client, logger },
         deps,
       );
+      logger?.debug?.(`reaction_added: 登録全体 ${elapsedMs(registerStartedAt)}ms（フロー全体 ${elapsedMs(flowStartedAt)}ms）`);
       return { outcome: 'registered', ...result };
     }
 
@@ -549,8 +591,9 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
 
   try {
     const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
-    const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
-    const calendars = await getCalendarsFn(value.workspaceId, db);
+    // 選択したカレンダーが本人のマイカレンダーの場合もあるため、反応者の userId も渡して解決する
+    const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
+    const calendars = await getCalendarsFn(value.workspaceId, value.reactorUserId, db);
     const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
     if (!calendar) {
       await respond?.({
@@ -642,8 +685,9 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
   }
 
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
-  const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
-  const calendars = await getCalendarsFn(value.workspaceId, db);
+  // 登録先が本人のマイカレンダーの場合もあるため、反応者の userId も渡して解決する
+  const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
+  const calendars = await getCalendarsFn(value.workspaceId, value.reactorUserId, db);
   const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
   if (!calendar) {
     await respond?.({

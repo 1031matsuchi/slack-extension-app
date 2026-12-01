@@ -105,6 +105,40 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(payload.registrantUserId, 'U_REACTOR');
   });
 
+  it('should pass the reactor user ID to the calendar resolver and register to the personal calendar', async () => {
+    const personalCalendar = [
+      { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー', isDefault: true },
+    ];
+    const deps = baseDeps({ getCalendarsFn: mock.fn(async () => personalCalendar) });
+
+    const result = await handleReactionAdded(baseEventArgs(), deps);
+
+    assert.strictEqual(result.outcome, 'registered');
+    // 反応者の userId が渡され、個人カレンダー優先の解決ができること
+    assert.deepEqual(deps.getCalendarsFn.mock.calls[0].arguments, ['W_TEAM_1', 'U_REACTOR', fakePrisma]);
+    assert.strictEqual(
+      deps.insertEventFn.mock.calls[0].arguments[2].googleCalendarId,
+      'mine@group.calendar.google.com',
+    );
+  });
+
+  it('should not crash when extraction fails while the calendar lookup also rejects', async () => {
+    const deps = baseDeps({
+      extractEventFn: mock.fn(async () => {
+        throw new Error('Gemini overloaded');
+      }),
+      getCalendarsFn: mock.fn(async () => {
+        throw new Error('DB down');
+      }),
+    });
+
+    const result = await handleReactionAdded(baseEventArgs(), deps);
+
+    // 抽出エラーの案内を返し、カレンダー取得の拒否が未処理のまま残らないこと
+    assert.strictEqual(result.outcome, 'extraction-error');
+    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /読み取り中にエラー/);
+  });
+
   it('should skip registration when an active record already exists', async () => {
     fakePrisma.calendarEventRegistration.findFirst = mock.fn(async () => ({ id: 1, status: 'registered' }));
     const deps = baseDeps();

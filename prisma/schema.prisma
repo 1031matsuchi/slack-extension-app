@@ -80,3 +80,20 @@ model CalendarEventRegistration {
   @@index([workspaceId, channelId, messageTs])
   @@map("calendar_event_registrations")
 }
+
+// 5. ユーザーごとの個人 Google カレンダー登録（message-calendar-bot 用）
+// 各 Slack ユーザーが自分の Google カレンダーを1件登録し、📅 リアクション時にワークスペースのカレンダーより優先して使う
+// 1ユーザー1件（workspaceId + userId で一意）。登録は本人の App Home から行い、サーバー側は Slack の userId を使う
+model UserCalendar {
+  id               Int      @id @default(autoincrement())        // 主キー（自動採番ID）
+  workspaceId      String   @map("workspace_id")                 // 設定対象のSlackワークスペースID
+  userId           String   @map("user_id")                       // 登録したSlackユーザーID（本人確認用）
+  googleCalendarId String   @map("google_calendar_id")          // 本人のGoogleカレンダーID（サービスアカウントに共有済みのもの）
+  label            String   @map("label")                        // 完了通知などに表示する名称（例: マイカレンダー）
+  createdAt        DateTime @default(now()) @map("created_at")   // レコード作成日時
+  updatedAt        DateTime @updatedAt @map("updated_at")        // レコード最終更新日時
+
+  @@unique([workspaceId, userId])
+  @@index([workspaceId])
+  @@map("user_calendars")
+}

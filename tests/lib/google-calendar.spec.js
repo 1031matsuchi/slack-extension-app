@@ -4,10 +4,16 @@ import {
   buildGoogleEventResource,
   createCalendarClient,
   deleteEvent,
+  deleteUserCalendar,
+  fetchCalendarInfo,
   findSimilarEvents,
+  findUserCalendarByCalendarId,
+  getRegistrationCalendars,
   getUpcomingEvents,
+  getUserCalendar,
   getWorkspaceCalendars,
   insertEvent,
+  upsertUserCalendar,
 } from '../../lib/google-calendar.js';
 
 describe('google-calendar', () => {
@@ -417,5 +423,203 @@ describe('google-calendar', () => {
     };
 
     assert.deepEqual(await getWorkspaceCalendars('T100', fakePrisma), []);
+  });
+
+  it('should return the personal calendar for a user who registered one', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          userId: 'U1',
+          googleCalendarId: 'mine@group.calendar.google.com',
+          label: 'マイカレンダー',
+        })),
+      },
+    };
+
+    assert.deepEqual(await getUserCalendar('T100', 'U1', fakePrisma), {
+      googleCalendarId: 'mine@group.calendar.google.com',
+      label: 'マイカレンダー',
+      isDefault: true,
+    });
+    assert.deepEqual(fakePrisma.userCalendar.findUnique.mock.calls[0].arguments[0], {
+      where: { workspaceId_userId: { workspaceId: 'T100', userId: 'U1' } },
+    });
+  });
+
+  it('should return null when the user has no personal calendar', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        findUnique: mock.fn(async () => null),
+      },
+    };
+
+    assert.strictEqual(await getUserCalendar('T100', 'U1', fakePrisma), null);
+  });
+
+  it('should return null when the Prisma client has no userCalendar model', async () => {
+    assert.strictEqual(await getUserCalendar('T100', 'U1', {}), null);
+    assert.strictEqual(await getUserCalendar('T100', 'U1', null), null);
+  });
+
+  it('should prefer the personal calendar over workspace calendars', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          userId: 'U1',
+          googleCalendarId: 'mine@group.calendar.google.com',
+          label: 'マイカレンダー',
+        })),
+      },
+      workspaceCalendar: {
+        findMany: mock.fn(async () => [
+          { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        ]),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => null),
+      },
+    };
+
+    const calendars = await getRegistrationCalendars('T100', 'U1', fakePrisma);
+
+    assert.deepEqual(calendars, [
+      { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー', isDefault: true },
+    ]);
+    // 個人カレンダーがある場合はワークスペースのカレンダー一覧は見に行かない
+    assert.strictEqual(fakePrisma.workspaceCalendar.findMany.mock.callCount(), 0);
+  });
+
+  it('should fall back to workspace calendars when the user has no personal calendar', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        findUnique: mock.fn(async () => null),
+      },
+      workspaceCalendar: {
+        findMany: mock.fn(async () => [
+          { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        ]),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => null),
+      },
+    };
+
+    const calendars = await getRegistrationCalendars('T100', 'U1', fakePrisma);
+
+    assert.deepEqual(calendars, [
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+    ]);
+  });
+
+  it('should find a user calendar registration by calendar ID', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        findFirst: mock.fn(async () => ({
+          workspaceId: 'T100',
+          userId: 'U2',
+          googleCalendarId: 'taken@group.calendar.google.com',
+          label: 'マイカレンダー',
+        })),
+      },
+    };
+
+    const row = await findUserCalendarByCalendarId('T100', 'taken@group.calendar.google.com', fakePrisma);
+
+    assert.strictEqual(row.userId, 'U2');
+  });
+
+  it('should upsert a personal calendar with a default label when the label is empty', async () => {
+    const upsertMock = mock.fn(async (args) => ({ id: 1, ...args.create }));
+    const fakePrisma = { userCalendar: { upsert: upsertMock } };
+
+    const row = await upsertUserCalendar(
+      'T100',
+      'U1',
+      { googleCalendarId: '  mine@group.calendar.google.com ', label: '   ' },
+      fakePrisma,
+    );
+
+    assert.strictEqual(row.label, 'マイカレンダー');
+    assert.strictEqual(row.googleCalendarId, 'mine@group.calendar.google.com');
+    assert.deepEqual(upsertMock.mock.calls[0].arguments[0].where, {
+      workspaceId_userId: { workspaceId: 'T100', userId: 'U1' },
+    });
+  });
+
+  it('should throw a clear error when the Prisma client has no userCalendar model', async () => {
+    await assert.rejects(() => upsertUserCalendar('T100', 'U1', { googleCalendarId: 'mine@group.calendar.google.com' }, {}), {
+      message: /prisma generate/,
+    });
+  });
+
+  it('should throw when upserting a personal calendar without a calendar ID', async () => {
+    const fakePrisma = { userCalendar: { upsert: mock.fn(async () => ({})) } };
+
+    await assert.rejects(() => upsertUserCalendar('T100', 'U1', { googleCalendarId: '  ' }, fakePrisma), {
+      message: 'Google カレンダーIDが指定されていません。',
+    });
+  });
+
+  it('should delete a personal calendar registration and return the count', async () => {
+    const fakePrisma = {
+      userCalendar: {
+        deleteMany: mock.fn(async () => ({ count: 1 })),
+      },
+    };
+
+    assert.strictEqual(await deleteUserCalendar('T100', 'U1', fakePrisma), 1);
+    assert.deepEqual(fakePrisma.userCalendar.deleteMany.mock.calls[0].arguments[0], {
+      where: { workspaceId: 'T100', userId: 'U1' },
+    });
+  });
+
+  it('should return 0 when deleting a personal calendar without a client', async () => {
+    assert.strictEqual(await deleteUserCalendar('T100', 'U1', null), 0);
+  });
+
+  it('should fetch calendar info when the service account can access it', async () => {
+    const fakeCalendar = {
+      calendars: {
+        get: mock.fn(async () => ({
+          data: { id: 'mine@group.calendar.google.com', summary: 'マイカレンダー', timeZone: 'Asia/Tokyo' },
+        })),
+      },
+    };
+
+    const info = await fetchCalendarInfo('mine@group.calendar.google.com', { calendarClient: fakeCalendar });
+
+    assert.deepEqual(info, {
+      id: 'mine@group.calendar.google.com',
+      summary: 'マイカレンダー',
+      timeZone: 'Asia/Tokyo',
+    });
+    assert.deepEqual(fakeCalendar.calendars.get.mock.calls[0].arguments[0], {
+      calendarId: 'mine@group.calendar.google.com',
+    });
+  });
+
+  it('should throw a friendly error when the calendar is not accessible', async () => {
+    const fakeCalendar = {
+      calendars: {
+        get: mock.fn(async () => {
+          const error = new Error('Not Found');
+          error.code = 404;
+          throw error;
+        }),
+      },
+    };
+
+    await assert.rejects(() => fetchCalendarInfo('nope@group.calendar.google.com', { calendarClient: fakeCalendar }), {
+      message:
+        'Google カレンダーへアクセスできません。カレンダーIDが正しいか、サービスアカウントに編集権限で共有されているか確認してください。',
+    });
+  });
+
+  it('should throw when fetching calendar info without credentials', async () => {
+    await assert.rejects(() => fetchCalendarInfo('mine@group.calendar.google.com', { env: {} }), {
+      message: 'Google サービスアカウント認証情報が設定されていません。',
+    });
   });
 });
