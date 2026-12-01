@@ -6,10 +6,13 @@ import { extractEventFromMessage, isMockGeminiEnabled } from '../../../lib/gemin
 // - allDay: 終日予定かどうか / date: 終日予定の日付（YYYY-MM-DD）
 // - startDateTime / endDateTime: 時刻付き予定の開始・終了（ISO 8601・+09:00 付き）
 // - location: 場所（任意）/ description: 説明文（任意）
+// - keywords: タイトルから切り出した固有名詞的なキーワード（最大5件・任意）。似た予定の検出に使う
 
 const TIMEZONE = 'Asia/Tokyo';
 const MAX_TITLE_LENGTH = 200;
 const MAX_DESCRIPTION_LENGTH = 2000;
+const MAX_KEYWORDS = 5;
+const MAX_KEYWORD_LENGTH = 50;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -85,11 +88,12 @@ export const buildExtractionPrompt = (messageText, referenceDate = new Date()) =
     '13. title はイベント名など、予定の内容が分かる短い見出しにしてください（例: 「ダンスバトル」）。',
     '14. 全角数字（１２時）や全角の「〜」「～」も半角と同じ意味で読んでください。',
     '15. 最後に確認してください: 返却する日付・時刻が、メッセージに書かれた日付・時刻と一致していますか。一致していない場合は、メッセージの表記に合わせて修正してから返してください。',
+    '16. タイトルから固有名詞的なキーワード（イベント名・団体名・場所名など、他の予定と区別できる言葉）を最大5件まで keywords に入れてください。例: 「ダンスバトル」→["ダンスバトル"]、「12/1 避難訓練 体育館」→["避難訓練", "体育館"]。タイトルと同じ言葉でも構いません。思い付かなければ空配列にしてください。',
     '',
-    '例: メッセージ「11/28日 12時~13時 ダンスバトル 場所：公民館」、基準日 2026-11-27 の場合 → {"hasEvent": true, "title": "ダンスバトル", "allDay": false, "date": null, "startDateTime": "2026-11-28T12:00:00+09:00", "endDateTime": "2026-11-28T13:00:00+09:00", "location": "公民館", "description": null}',
+    '例: メッセージ「11/28日 12時~13時 ダンスバトル 場所：公民館」、基準日 2026-11-27 の場合 → {"hasEvent": true, "title": "ダンスバトル", "allDay": false, "date": null, "startDateTime": "2026-11-28T12:00:00+09:00", "endDateTime": "2026-11-28T13:00:00+09:00", "location": "公民館", "description": null, "keywords": ["ダンスバトル"]}',
     '',
     '返却する JSON の形式:',
-    '{"hasEvent": true, "title": "ダンスバトル", "allDay": false, "date": null, "startDateTime": "2026-11-28T12:00:00+09:00", "endDateTime": "2026-11-28T13:00:00+09:00", "location": "公民館", "description": null}',
+    '{"hasEvent": true, "title": "ダンスバトル", "allDay": false, "date": null, "startDateTime": "2026-11-28T12:00:00+09:00", "endDateTime": "2026-11-28T13:00:00+09:00", "location": "公民館", "description": null, "keywords": ["ダンスバトル"]}',
     '',
     '解析対象のメッセージ:',
     messageText,
@@ -123,6 +127,16 @@ export const normalizeExtractedEvent = (raw) => {
     typeof raw.description === 'string' && raw.description.trim()
       ? raw.description.trim().slice(0, MAX_DESCRIPTION_LENGTH)
       : null;
+  // キーワードは文字列の配列だけを受け付け、空文字・重複を除いて最大5件までにする（無ければ空配列）
+  const keywords = Array.isArray(raw.keywords)
+    ? [
+        ...new Set(
+          raw.keywords
+            .filter((item) => typeof item === 'string' && item.trim())
+            .map((item) => item.normalize('NFKC').trim().slice(0, MAX_KEYWORD_LENGTH)),
+        ),
+      ].slice(0, MAX_KEYWORDS)
+    : [];
 
   const normalized = {
     hasEvent: true,
@@ -133,6 +147,7 @@ export const normalizeExtractedEvent = (raw) => {
     endDateTime: null,
     location,
     description,
+    keywords,
   };
 
   // 終日予定: date があり、開始時刻が無い場合

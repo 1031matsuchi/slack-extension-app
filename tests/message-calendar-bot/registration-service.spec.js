@@ -5,12 +5,16 @@ import {
   ACTION_CONFIRM_KEEP,
   ACTION_CONFIRM_REPLACE,
   ACTION_DELETE_EVENT,
+  ACTION_REQUEST_DELETE,
   ACTION_SELECT_CALENDAR,
   handleDeleteEvent,
+  handleDeleteRequestSubmit,
   handleReactionAdded,
+  handleRequestDelete,
   handleSelectCalendar,
   handleSimilarConfirmation,
   parseActionValue,
+  VIEW_DELETE_REQUEST_MODAL,
 } from '../../apps/message-calendar-bot/services/registration-service.js';
 
 const TIMED_EVENT = {
@@ -46,7 +50,13 @@ describe('message-calendar-bot registration service', () => {
       conversations: {
         history: mock.fn(async () => ({ messages: [{ text: '明日15時から架空テスト会議をします' }] })),
       },
-      chat: { postMessage: mock.fn(async () => ({ ts: '1700000001.000200' })) },
+      chat: {
+        postMessage: mock.fn(async () => ({ ts: '1700000001.000200' })),
+        postEphemeral: mock.fn(async () => ({})),
+      },
+      views: {
+        open: mock.fn(async () => ({ ok: true })),
+      },
       users: { info: mock.fn(async () => ({ user: { is_primary_owner: false } })) },
     };
     fakePrisma = {
@@ -103,22 +113,26 @@ describe('message-calendar-bot registration service', () => {
     const payload = parseActionValue(deleteButton.value);
     assert.strictEqual(payload.googleEventId, 'evt_1');
     assert.strictEqual(payload.registrantUserId, 'U_REACTOR');
+    // 削除ボタンと並んで削除依頼ボタンが出ること（見る人で振る舞いが変わる）
+    const requestButton = completion.blocks[1].elements[1];
+    assert.strictEqual(requestButton.action_id, ACTION_REQUEST_DELETE);
+    assert.strictEqual(parseActionValue(requestButton.value).kind, 'request-delete');
   });
 
-  it('should pass the reactor user ID to the calendar resolver and register to the personal calendar', async () => {
-    const personalCalendar = [
-      { googleCalendarId: 'mine@group.calendar.google.com', label: 'マイカレンダー', isDefault: true },
+  it('should resolve registration calendars without the reactor user ID', async () => {
+    const sharedCalendar = [
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
     ];
-    const deps = baseDeps({ getCalendarsFn: mock.fn(async () => personalCalendar) });
+    const deps = baseDeps({ getCalendarsFn: mock.fn(async () => sharedCalendar) });
 
     const result = await handleReactionAdded(baseEventArgs(), deps);
 
     assert.strictEqual(result.outcome, 'registered');
-    // 反応者の userId が渡され、個人カレンダー優先の解決ができること
-    assert.deepEqual(deps.getCalendarsFn.mock.calls[0].arguments, ['W_TEAM_1', 'U_REACTOR', fakePrisma]);
+    // 登録先は共有カレンダー一本化のため、反応者の userId は解決に渡さない
+    assert.deepEqual(deps.getCalendarsFn.mock.calls[0].arguments, ['W_TEAM_1', fakePrisma]);
     assert.strictEqual(
       deps.insertEventFn.mock.calls[0].arguments[2].googleCalendarId,
-      'mine@group.calendar.google.com',
+      'shared@group.calendar.google.com',
     );
   });
 
@@ -386,6 +400,179 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'deleted');
     assert.strictEqual(deleteEventFn.mock.callCount(), 1);
+  });
+
+  it('should open the delete-request modal when a non-registrant requests deletion', async () => {
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    });
+
+    const result = await handleRequestDelete(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { user: { id: 'U_STRANGER' }, actions: [{ value }], trigger_id: 'TRIG_1' },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {},
+    );
+
+    assert.strictEqual(result.outcome, 'awaiting-delete-request');
+    // メッセージ欄付きの依頼モーダルが開く（この時点ではまだ誰にも通知しない）
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
+    const opened = fakeClient.views.open.mock.calls[0].arguments[0];
+    assert.strictEqual(opened.view.callback_id, VIEW_DELETE_REQUEST_MODAL);
+    assert.strictEqual(parseActionValue(opened.view.private_metadata).registrantUserId, 'U_REACTOR');
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.callCount(), 0);
+  });
+
+  it('should guide the registrant to the delete button instead of requesting', async () => {
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    });
+
+    const result = await handleRequestDelete(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { user: { id: 'U_REACTOR' }, actions: [{ value }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {},
+    );
+
+    assert.strictEqual(result.outcome, 'self-request');
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+    assert.match(respond.mock.calls[0].arguments[0].text, /削除する/);
+  });
+
+  it('should reject a delete request with an invalid value', async () => {
+    const respond = mock.fn(async () => ({}));
+
+    const result = await handleRequestDelete(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { user: { id: 'U_STRANGER' }, actions: [{ value: 'not-json' }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {},
+    );
+
+    assert.strictEqual(result.outcome, 'invalid-value');
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 0);
+  });
+
+  it('should notify the registrant with the message when the delete-request modal is submitted', async () => {
+    const payload = {
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    };
+
+    const result = await handleDeleteRequestSubmit({
+      ack: mock.fn(async () => ({})),
+      body: { user: { id: 'U_STRANGER' } },
+      view: {
+        private_metadata: JSON.stringify(payload),
+        state: {
+          values: {
+            delete_request_message_block: {
+              delete_request_message_input: { value: '日程が変更になったので削除をお願いします' },
+            },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(result.outcome, 'requested');
+    // スレッドで登録者をメンションし、入力したメッセージも一緒に伝える
+    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    assert.strictEqual(posted.thread_ts, '1700000000.000100');
+    assert.match(posted.text, /U_STRANGER/);
+    assert.match(posted.text, /U_REACTOR/);
+    assert.match(posted.text, /日程が変更になったので削除をお願いします/);
+    // 依頼者本人にはこっそり（ephemeral）完了を知らせる
+    assert.strictEqual(fakeClient.chat.postEphemeral.mock.calls[0].arguments[0].user, 'U_STRANGER');
+  });
+
+  it('should notify the registrant without a message line when the message is empty', async () => {
+    const payload = {
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    };
+
+    const result = await handleDeleteRequestSubmit({
+      ack: mock.fn(async () => ({})),
+      body: { user: { id: 'U_STRANGER' } },
+      view: {
+        private_metadata: JSON.stringify(payload),
+        state: {
+          values: {
+            delete_request_message_block: { delete_request_message_input: { value: '   ' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(result.outcome, 'requested');
+    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    assert(!posted.text.includes('メッセージ:'));
+  });
+
+  it('should DM the requester when the delete-request modal payload is invalid', async () => {
+    const result = await handleDeleteRequestSubmit({
+      ack: mock.fn(async () => ({})),
+      body: { user: { id: 'U_STRANGER' } },
+      view: { private_metadata: 'not-json', state: { values: {} } },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(result.outcome, 'invalid-value');
+    // スレッドへの通知はせず、依頼者へ DM で知らせる
+    assert.strictEqual(fakeClient.chat.postMessage.mock.calls[0].arguments[0].channel, 'U_STRANGER');
+    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /読み取れませんでした/);
   });
 
   it('should ask for confirmation when a similar event already exists', async () => {

@@ -3,6 +3,7 @@ import { beforeEach, describe, it, mock } from 'node:test';
 import {
   confirmSimilarCallback,
   deleteEventCallback,
+  requestDeleteCallback,
   selectCalendarCallback,
 } from '../../apps/message-calendar-bot/listeners/actions/calendar-actions.js';
 
@@ -43,6 +44,16 @@ describe('message-calendar-bot calendar action listeners', () => {
     assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
   });
 
+  it('should delegate delete requests to the service', async () => {
+    const handleFn = mock.fn(async () => ({ outcome: 'requested' }));
+    const args = { ack: mock.fn(), body: {}, client: {}, respond: mock.fn(), logger: fakeLogger };
+
+    await requestDeleteCallback(args, { handleRequestDeleteFn: handleFn });
+
+    assert.strictEqual(handleFn.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
+  });
+
   it('should catch and log error when the service throws', async () => {
     const handleFn = mock.fn(async () => {
       throw new Error('service exploded');
@@ -51,7 +62,8 @@ describe('message-calendar-bot calendar action listeners', () => {
 
     await selectCalendarCallback(args, { handleSelectCalendarFn: handleFn });
     await deleteEventCallback(args, { handleDeleteEventFn: handleFn });
+    await requestDeleteCallback(args, { handleRequestDeleteFn: handleFn });
 
-    assert.strictEqual(fakeLogger.error.mock.callCount(), 2);
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 3);
   });
 });

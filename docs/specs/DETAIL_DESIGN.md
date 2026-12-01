@@ -81,8 +81,8 @@
 - **`WorkspaceCalendar`** (`workspace_calendars`): `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け。`workspaceId` + `googleCalendarId` で一意、`label`（選択ボタン表示名）、`isDefault` を持つ。行が無い場合は既存 `WorkspaceCalendarConfig` の単一カレンダーを既定として使う。
 - **`CalendarEventRegistration`** (`calendar_event_registrations`): Bot 経由で登録した予定の記録。`workspaceId` + `channelId` + `messageTs` で重複判定し、`googleEventId` / `googleCalendarId` / `registrantUserId` / `status`（`registered` / `deleted`）を持つ。削除後に再登録できるよう、有効な登録だけを重複とみなす。
 
-### 5.2.1 追加済みモデル（マイグレーション `20261201100000_user_calendars` 適用対象）
-- **`UserCalendar`** (`user_calendars`): `message-calendar-bot` のマイカレンダー（ユーザー個人のカレンダー）登録向け。`workspaceId` + `userId` で一意（1ユーザー1件）、`googleCalendarId`、`label` を持つ。📅 リアクション時の登録先解決でワークスペースのカレンダーより優先される。
+### 5.2.1 廃止済みモデル（マイグレーション `20261201110000_remove_user_calendars` で削除）
+- **`UserCalendar`** (`user_calendars`): `message-calendar-bot` のマイカレンダー（ユーザー個人のカレンダー）登録向けに 2026-12-01 午前中に追加したが、同日にナーマの指示で廃止した。`prisma/migrations/20261201100000_user_calendars/` で作成したテーブルを `prisma/migrations/20261201110000_remove_user_calendars/` で削除する（ロールフォワード）。
 
 ### 5.3 次期追加予定モデル（TBD：詳細設計確定後にマイグレーション追加）
 - **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory`）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。

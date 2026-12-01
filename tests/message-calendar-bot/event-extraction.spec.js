@@ -52,7 +52,47 @@ describe('message-calendar-bot event extraction', () => {
       endDateTime: null,
       location: '体育館',
       description: null,
+      keywords: [],
     });
+  });
+
+  it('should normalize keywords from the extraction result', () => {
+    const result = normalizeExtractedEvent({
+      hasEvent: true,
+      title: '避難訓練',
+      allDay: true,
+      date: '2026-12-01',
+      startDateTime: null,
+      endDateTime: null,
+      location: '体育館',
+      description: null,
+      keywords: ['避難訓練', ' 体育館 ', '避難訓練', '', 42, '体育館'],
+    });
+
+    // 空文字・非文字列・重複を除き、正規化して返す
+    assert.deepEqual(result.keywords, ['避難訓練', '体育館']);
+  });
+
+  it('should default keywords to an empty array when missing', () => {
+    const result = normalizeExtractedEvent({
+      hasEvent: true,
+      title: '文化祭',
+      allDay: true,
+      date: '2026-12-01',
+      startDateTime: null,
+      endDateTime: null,
+      location: null,
+      description: null,
+    });
+
+    assert.deepEqual(result.keywords, []);
+  });
+
+  it('should ask Gemini for proper-noun keywords in the extraction prompt', () => {
+    const prompt = buildExtractionPrompt('12/1 避難訓練 体育館', new Date('2026-11-27T10:00:00+09:00'));
+
+    assert.match(prompt, /固有名詞的なキーワード/);
+    assert.match(prompt, /"keywords": \["ダンスバトル"\]/);
   });
 
   it('should default the end time to one hour after the start when omitted', () => {

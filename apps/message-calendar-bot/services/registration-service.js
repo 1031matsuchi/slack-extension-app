@@ -16,6 +16,14 @@ export const COMPLETED_REACTION = 'white_check_mark';
 export const ACTION_SELECT_CALENDAR = 'select_calendar_for_registration';
 /** 予定削除ボタンの action_id */
 export const ACTION_DELETE_EVENT = 'delete_registered_event';
+/** 予定の削除依頼ボタンの action_id */
+export const ACTION_REQUEST_DELETE = 'request_delete_event';
+/** 削除依頼モーダルの callback_id */
+export const VIEW_DELETE_REQUEST_MODAL = 'submit_delete_request_modal';
+/** 削除依頼モーダルのメッセージ入力ブロックID */
+const BLOCK_DELETE_REQUEST_MESSAGE = 'delete_request_message_block';
+/** 削除依頼モーダルのメッセージ入力 action_id */
+const INPUT_DELETE_REQUEST_MESSAGE = 'delete_request_message_input';
 /** 似た予定の確認で「前のを削除して登録」ボタンの action_id */
 export const ACTION_CONFIRM_REPLACE = 'confirm_replace_similar_event';
 /** 似た予定の確認で「このまま登録する」ボタンの action_id */
@@ -204,7 +212,11 @@ const toSummaryEvent = (item) => {
 const buildSimilarConfirmBlocks = (event, similarEvents, base) => {
   const lines = ['⚠️ 似た予定がすでに登録されています。', `新: ${formatEventSummary(event)}`, '登録済み:'];
   for (const item of similarEvents) {
-    lines.push(`• ${formatEventSummary(toSummaryEvent(item))}`);
+    const summary = formatEventSummary(toSummaryEvent(item));
+    // キーワード一致で検出された場合は、なぜ似ていると判断したか分かるよう一致したキーワードを表示する
+    const keywordNote =
+      item.matchedKeywords?.length > 0 ? `（キーワード「${item.matchedKeywords.join('」「')}」が一致）` : '';
+    lines.push(`• ${summary}${keywordNote}`);
   }
   const elements = [
     {
@@ -283,6 +295,12 @@ const buildCompletionBlocks = (event, calendar, deletePayload, htmlLink) => {
           style: 'danger',
           action_id: ACTION_DELETE_EVENT,
           value: buildActionValue({ ...deletePayload, kind: 'delete-event' }),
+        },
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: '🙏 削除を依頼する', emoji: true },
+          action_id: ACTION_REQUEST_DELETE,
+          value: buildActionValue({ ...deletePayload, kind: 'request-delete' }),
         },
       ],
     },
@@ -452,7 +470,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     // 抽出が失敗して先に return しても未処理の拒否にならないよう、ここで catch を付けておく
     const reactorUserId = event?.user;
     const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
-    const calendarsPromise = getCalendarsFn(workspaceId, reactorUserId, db);
+    const calendarsPromise = getCalendarsFn(workspaceId, db);
     calendarsPromise.catch(() => {});
 
     // 3. Gemini で予定を抽出する（基準日はリアクションが押された日時・JST）
@@ -488,7 +506,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       return { outcome: 'no-event' };
     }
 
-    // 4. 登録先カレンダーを取得する（本人のマイカレンダー登録があればそれを優先し、無ければワークスペースのカレンダーを使う）
+    // 4. 登録先カレンダー（共有カレンダー）を取得する
     const calendarsStartedAt = startTimer();
     const calendars = await calendarsPromise;
     logger?.debug?.(`reaction_added: 登録先カレンダー取得 ${elapsedMs(calendarsStartedAt)}ms`);
@@ -533,7 +551,9 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         { workspaceId, channelId, messageTs, reactorUserId, event: extracted, calendar: calendars[0], client, logger },
         deps,
       );
-      logger?.debug?.(`reaction_added: 登録全体 ${elapsedMs(registerStartedAt)}ms（フロー全体 ${elapsedMs(flowStartedAt)}ms）`);
+      logger?.debug?.(
+        `reaction_added: 登録全体 ${elapsedMs(registerStartedAt)}ms（フロー全体 ${elapsedMs(flowStartedAt)}ms）`,
+      );
       return { outcome: 'registered', ...result };
     }
 
@@ -591,9 +611,9 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
 
   try {
     const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
-    // 選択したカレンダーが本人のマイカレンダーの場合もあるため、反応者の userId も渡して解決する
+    // 選択された共有カレンダーが今も登録先として有効か確認するため、一覧を改めて取得する
     const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
-    const calendars = await getCalendarsFn(value.workspaceId, value.reactorUserId, db);
+    const calendars = await getCalendarsFn(value.workspaceId, db);
     const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
     if (!calendar) {
       await respond?.({
@@ -685,9 +705,9 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
   }
 
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
-  // 登録先が本人のマイカレンダーの場合もあるため、反応者の userId も渡して解決する
+  // 選択された共有カレンダーが今も登録先として有効か確認するため、一覧を改めて取得する
   const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
-  const calendars = await getCalendarsFn(value.workspaceId, value.reactorUserId, db);
+  const calendars = await getCalendarsFn(value.workspaceId, db);
   const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
   if (!calendar) {
     await respond?.({
@@ -838,7 +858,7 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
   const isOwner = clickerUserId ? await isPrimaryOwner(client, clickerUserId, logger) : false;
   if (!isRegistrant && !isOwner) {
     await respond?.({
-      text: 'この予定を削除できるのは、登録した本人またはワークスペース管理者です。',
+      text: 'この予定を削除できるのは、登録した本人またはワークスペース管理者です。削除してほしいときは「🙏 削除を依頼する」を押してください。',
       response_type: 'ephemeral',
       replace_original: false,
     });
@@ -876,4 +896,179 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
     await respond?.({ text: `削除中にエラーが発生しました。（${error.message}）`, replace_original: false });
     return { outcome: 'error', error };
   }
+};
+
+/**
+ * 削除依頼モーダル（Modal View）を構築する
+ * 依頼の理由などを登録者へ伝えるメッセージ欄（任意）を付ける。依頼対象の情報は private_metadata で送信時に参照する
+ *
+ * @param {object} payload - ボタンに埋め込まれていた依頼対象の情報（registrantUserId / title 等）
+ * @returns {object} Slack views.open 用の view オブジェクト
+ */
+export const buildDeleteRequestModal = (payload) => ({
+  type: 'modal',
+  callback_id: VIEW_DELETE_REQUEST_MODAL,
+  private_metadata: JSON.stringify(payload),
+  title: {
+    type: 'plain_text',
+    text: '削除を依頼する',
+  },
+  submit: {
+    type: 'plain_text',
+    text: '依頼を送信する',
+  },
+  close: {
+    type: 'plain_text',
+    text: 'キャンセル',
+  },
+  blocks: [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `「${payload?.title ?? '予定'}」の削除を登録者へ依頼します。`,
+      },
+    },
+    {
+      type: 'input',
+      block_id: BLOCK_DELETE_REQUEST_MESSAGE,
+      optional: true,
+      label: {
+        type: 'plain_text',
+        text: '登録者へのメッセージ（任意）',
+      },
+      element: {
+        type: 'plain_text_input',
+        action_id: INPUT_DELETE_REQUEST_MESSAGE,
+        multiline: true,
+        placeholder: {
+          type: 'plain_text',
+          text: '例: 日程が変更になったので削除をお願いします',
+        },
+      },
+    },
+  ],
+});
+
+/**
+ * 予定の削除依頼ボタンの処理
+ * Slack の共有メッセージは見る人ごとにボタンを変えられないため、削除ボタンと依頼ボタンの両方を出し、
+ * 押した人によって振る舞いを変える（登録者本人なら自分で削除できる旨を案内し、それ以外なら依頼モーダルを開く）
+ *
+ * @param {object} args - Slack Bolt アクションハンドラー引数
+ * @param {Function} args.ack - 3秒以内の応答用
+ * @param {object} args.body - アクションのペイロード
+ * @param {object} args.client - Slack WebClient
+ * @param {Function} [args.respond] - 元メッセージ差し替え用
+ * @returns {Promise<object>} 処理結果
+ */
+export const handleRequestDelete = async ({ ack, body, client, respond }) => {
+  await ack();
+  const clickerUserId = body?.user?.id;
+  const value = parseActionValue(body?.actions?.[0]?.value ?? '');
+  if (value?.kind !== 'request-delete' || !value?.googleEventId || !value?.googleCalendarId) {
+    await respond?.({ text: '依頼対象を読み取れませんでした。', replace_original: false });
+    return { outcome: 'invalid-value' };
+  }
+  if (!clickerUserId) {
+    await respond?.({ text: '依頼者を特定できませんでした。', response_type: 'ephemeral', replace_original: false });
+    return { outcome: 'unknown-requester' };
+  }
+
+  const registrantUserId = value.registrantUserId;
+
+  // 自分が登録した予定の場合は依頼ではなく削除ボタンを使うよう案内する
+  if (clickerUserId === registrantUserId) {
+    await respond?.({
+      text: 'この予定はあなたが登録したものです。「🗑️ この予定を削除する」から削除できます。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'self-request' };
+  }
+
+  if (!registrantUserId || !value.channelId || !value.messageTs) {
+    await respond?.({
+      text: '登録した人が分からないため、削除を依頼できませんでした。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'unknown-registrant' };
+  }
+
+  // メッセージ欄付きの依頼モーダルを開く（送信はモーダルの送信ハンドラーで行う）
+  await client.views.open({
+    trigger_id: body?.trigger_id,
+    view: buildDeleteRequestModal(value),
+  });
+  return { outcome: 'awaiting-delete-request' };
+};
+
+/**
+ * 削除依頼モーダル「依頼を送信する」の処理
+ * スレッドで登録者をメンションして依頼とメッセージを伝え、依頼者本人には完了をこっそり知らせる
+ *
+ * @param {object} args - Slack Bolt ビューハンドラー引数
+ * @param {Function} args.ack - 3秒以内の応答用
+ * @param {object} args.body - ビューのペイロード
+ * @param {object} args.view - 送信されたモーダルの内容
+ * @param {object} args.client - Slack WebClient
+ * @param {object} args.logger - ロガー
+ * @returns {Promise<object>} 処理結果
+ */
+export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logger }) => {
+  await ack();
+  const clickerUserId = body?.user?.id;
+  const payload = parseActionValue(view?.private_metadata ?? '');
+
+  // モーダルは既に閉じているため、読み取れない場合は依頼者へ DM で知らせる（無言にしない）
+  if (!clickerUserId || !payload || payload.kind !== 'request-delete' || !payload.googleEventId) {
+    if (clickerUserId) {
+      try {
+        await client.chat.postMessage({ channel: clickerUserId, text: '依頼内容を読み取れませんでした。' });
+      } catch (error) {
+        logger?.error?.(error);
+      }
+    }
+    return { outcome: 'invalid-value' };
+  }
+
+  const title = payload.title ?? '予定';
+  const registrantUserId = payload.registrantUserId;
+  const channelId = payload.channelId;
+  const messageTs = payload.messageTs;
+  if (!registrantUserId || !channelId || !messageTs) {
+    try {
+      await client.chat.postMessage({
+        channel: clickerUserId,
+        text: '登録した人が分からないため、削除を依頼できませんでした。',
+      });
+    } catch (error) {
+      logger?.error?.(error);
+    }
+    return { outcome: 'unknown-registrant' };
+  }
+
+  const requestMessage =
+    view?.state?.values?.[BLOCK_DELETE_REQUEST_MESSAGE]?.[INPUT_DELETE_REQUEST_MESSAGE]?.value?.trim() ?? '';
+  const lines = [`🙏 <@${clickerUserId}> さんが「${title}」の削除を依頼しました。`];
+  if (requestMessage) {
+    lines.push(`メッセージ: ${requestMessage}`);
+  }
+  lines.push(`<@${registrantUserId}> さん、不要であれば「🗑️ この予定を削除する」ボタンで削除してください。`);
+  await client.chat.postMessage({
+    channel: channelId,
+    thread_ts: messageTs,
+    text: lines.join('\n'),
+  });
+  try {
+    await client.chat.postEphemeral({
+      channel: channelId,
+      user: clickerUserId,
+      text: `削除を依頼しました。<@${registrantUserId}> さんに通知しました。`,
+    });
+  } catch (error) {
+    logger?.warn?.(`削除依頼の完了通知に失敗しました: ${error.message}`);
+  }
+  return { outcome: 'requested' };
 };
