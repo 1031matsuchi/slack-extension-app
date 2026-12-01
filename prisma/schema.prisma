@@ -43,3 +43,40 @@ model WorkspaceCalendarConfig {
 
   @@map("workspace_calendar_configs")
 }
+
+// 3. ワークスペースごとの複数 Google カレンダー管理（message-calendar-bot 用）
+// 1ワークスペースに複数カレンダーを登録し、Slack 上のボタンで登録先を選べるようにする
+// 既存の WorkspaceCalendarConfig（単一カレンダー）は残し、ここに行が無い場合はそちらを既定として使う
+model WorkspaceCalendar {
+  id               Int      @id @default(autoincrement())        // 主キー（自動採番ID）
+  workspaceId      String   @map("workspace_id")                 // 設定対象のSlackワークスペースID
+  googleCalendarId String   @map("google_calendar_id")          // 連携先のGoogleカレンダーID（メールアドレス形式など）
+  label            String   @map("label")                        // Slackの選択ボタンに表示する名称（例: 全体行事）
+  isDefault        Boolean  @default(false) @map("is_default")   // カレンダーが1件のとき自動選択される既定カレンダーかどうか
+  createdAt        DateTime @default(now()) @map("created_at")   // レコード作成日時
+  updatedAt        DateTime @updatedAt @map("updated_at")        // レコード最終更新日時
+
+  @@unique([workspaceId, googleCalendarId])
+  @@index([workspaceId])
+  @@map("workspace_calendars")
+}
+
+// 4. Bot経由で登録した予定の記録（message-calendar-bot 用）
+// 同一メッセージからの重複登録防止（MC-04）と Slack 上からの予定削除（MC-05）のために保持する
+// 削除後に同じメッセージへ再度 📅 を付けた場合は再登録できるよう、status で有効な登録だけを重複とみなす
+model CalendarEventRegistration {
+  id               Int      @id @default(autoincrement())        // 主キー（自動採番ID）
+  workspaceId      String   @map("workspace_id")                 // 登録先のSlackワークスペースID
+  channelId        String   @map("channel_id")                   // 元メッセージがあるSlackチャンネルID
+  messageTs        String   @map("message_ts")                   // 元メッセージのタイムスタンプ（重複判定キー）
+  googleEventId    String   @map("google_event_id")              // Google カレンダーに登録されたイベントID（削除時に使用）
+  googleCalendarId String   @map("google_calendar_id")          // 登録先のGoogleカレンダーID（削除時に使用）
+  title            String   @map("title")                        // 登録した予定のタイトル（完了・削除通知の表示用）
+  registrantUserId String   @map("registrant_user_id")          // 📅 リアクションを付けたSlackユーザーID（削除権限の判定用）
+  status           String   @default("registered") @map("status") // 登録状態（registered: 有効 / deleted: 削除済み）
+  createdAt        DateTime @default(now()) @map("created_at")   // レコード作成日時（登録日時）
+  updatedAt        DateTime @updatedAt @map("updated_at")        // レコード最終更新日時
+
+  @@index([workspaceId, channelId, messageTs])
+  @@map("calendar_event_registrations")
+}

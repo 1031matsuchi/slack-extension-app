@@ -1,0 +1,835 @@
+import { deleteEvent, findSimilarEvents, getWorkspaceCalendars, insertEvent } from '../../../lib/google-calendar.js';
+import { prisma } from '../../../lib/prisma.js';
+import { extractEventFromText, extractMessageText, formatEventSummary } from './event-extraction.js';
+
+// 📅 / 📆 リアクションを起点に予定登録・削除を行う Bot の中核フロー
+// リスナー（Slack とのやり取り）と分離し、ここでは業務ロジックだけを扱う
+// Slack の client への依存は引数で受け取り、Google カレンダー・DB・Gemini 呼び出しは DI 可能にしてある
+
+/** 起動トリガーとなるリアクション名（📅 calendar / 📆 date・tear_off_calendar / 🗓️ spiral_calendar_pad・spiral_calendar） */
+export const TRIGGER_REACTIONS = ['calendar', 'date', 'tear_off_calendar', 'spiral_calendar_pad', 'spiral_calendar'];
+
+/** 登録完了時に元メッセージへ付与するリアクション名（✅） */
+export const COMPLETED_REACTION = 'white_check_mark';
+
+/** カレンダー選択ボタンの action_id */
+export const ACTION_SELECT_CALENDAR = 'select_calendar_for_registration';
+/** 予定削除ボタンの action_id */
+export const ACTION_DELETE_EVENT = 'delete_registered_event';
+/** 似た予定の確認で「前のを削除して登録」ボタンの action_id */
+export const ACTION_CONFIRM_REPLACE = 'confirm_replace_similar_event';
+/** 似た予定の確認で「このまま登録する」ボタンの action_id */
+export const ACTION_CONFIRM_KEEP = 'confirm_register_similar_anyway';
+/** 似た予定の確認で「登録しない」ボタンの action_id */
+export const ACTION_CANCEL_REGISTRATION = 'cancel_similar_registration';
+
+// 同一メッセージへの同時リアクションで二重登録しないよう、処理中のキーをプロセス内で保持する
+// キー: `${workspaceId}:${channelId}:${messageTs}`
+const inFlightRegistrations = new Set();
+
+/**
+ * 処理中の重複実行防止キーを組み立てる
+ *
+ * @param {string} workspaceId - Slack ワークスペースID
+ * @param {string} channelId - Slack チャンネルID
+ * @param {string} messageTs - 元メッセージのタイムスタンプ
+ * @returns {string} ロック用キー
+ */
+const buildLockKey = (workspaceId, channelId, messageTs) => `${workspaceId}:${channelId}:${messageTs}`;
+
+/**
+ * 元メッセージへスレッド返信する（失敗しても呼び出し元の処理は止めない）
+ *
+ * @param {object} client - Slack WebClient
+ * @param {string} channelId - 投稿先チャンネルID
+ * @param {string} messageTs - スレッドの親メッセージ ts
+ * @param {string} text - 返信テキスト
+ * @param {object} [logger] - ロガー
+ * @returns {Promise<void>}
+ */
+const postThreadReply = async (client, channelId, messageTs, text, logger) => {
+  try {
+    await client.chat.postMessage({ channel: channelId, thread_ts: messageTs, text });
+  } catch (error) {
+    logger?.warn?.(`スレッド返信に失敗しました: ${error.message}`);
+  }
+};
+
+/**
+ * Slack メッセージを取得する
+ * reactions.get を優先し（メッセージ本文とリアクション一覧を1回で取得できる）、
+ * 失敗時は conversations.history で代替する
+ *
+ * @param {object} client - Slack WebClient
+ * @param {string} channelId - Slack チャンネルID
+ * @param {string} messageTs - メッセージのタイムスタンプ
+ * @returns {Promise<{ message: object, reactions: Array<object> }>} メッセージとリアクション一覧
+ */
+const fetchMessageWithReactions = async (client, channelId, messageTs) => {
+  try {
+    const response = await client.reactions.get({ channel: channelId, timestamp: messageTs });
+    if (response?.message) {
+      return { message: response.message, reactions: response.message.reactions ?? [] };
+    }
+  } catch {
+    // reactions.get が使えない環境では history へフォールバックする
+  }
+
+  const history = await client.conversations.history({
+    channel: channelId,
+    latest: messageTs,
+    inclusive: true,
+    limit: 1,
+  });
+  const message = history?.messages?.[0] ?? null;
+  return { message, reactions: message?.reactions ?? [] };
+};
+
+/**
+ * 有効な登録記録（status=registered）を DB から探す（重複登録防止 MC-04）
+ * DB 未接続・モデル未生成の場合は null を返し、✅ リアクションによる判定に任せる
+ *
+ * @param {object | null} prismaClient - PrismaClient（DI用）
+ * @param {string} workspaceId - Slack ワークスペースID
+ * @param {string} channelId - Slack チャンネルID
+ * @param {string} messageTs - 元メッセージのタイムスタンプ
+ * @returns {Promise<object | null>} 登録記録、または無ければ null
+ */
+const findActiveRegistration = async (prismaClient, workspaceId, channelId, messageTs) => {
+  const model = prismaClient?.calendarEventRegistration;
+  if (!model) {
+    return null;
+  }
+  return model.findFirst({
+    where: { workspaceId, channelId, messageTs, status: 'registered' },
+  });
+};
+
+/**
+ * カレンダー選択ボタンの value に載せる JSON を作る
+ * Slack の button value は 2000 文字までのため、説明文は 500 文字までに切り詰める
+ *
+ * @param {object} payload - ボタンに埋め込む情報
+ * @returns {string} JSON 文字列
+ */
+const buildActionValue = (payload) => {
+  const trimmed = { ...payload };
+  if (trimmed.event?.description && trimmed.event.description.length > 500) {
+    trimmed.event = { ...trimmed.event, description: `${trimmed.event.description.slice(0, 500)}…` };
+  }
+  return JSON.stringify(trimmed);
+};
+
+/**
+ * アクションの value（JSON 文字列）を解析する
+ *
+ * @param {string} value - ボタンの value
+ * @returns {object | null} 解析結果、または不正な場合は null
+ */
+export const parseActionValue = (value) => {
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * カレンダー選択用の Block Kit を構築する
+ *
+ * @param {object} event - 正規化された予定データ
+ * @param {Array<object>} calendars - 選択肢のカレンダー一覧
+ * @param {object} base - ボタン value の共通情報
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildCalendarSelectBlocks = (event, calendars, base) => {
+  const elements = calendars.map((calendar) => ({
+    type: 'button',
+    text: { type: 'plain_text', text: calendar.label, emoji: true },
+    action_id: ACTION_SELECT_CALENDAR,
+    value: buildActionValue({ ...base, kind: 'select-calendar', calendarId: calendar.googleCalendarId }),
+  }));
+
+  return [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `📅 予定を読み取りました。登録先のカレンダーを選んでください。\n${formatEventSummary(event)}`,
+      },
+    },
+    { type: 'actions', elements },
+  ];
+};
+
+/**
+ * Google カレンダーから返された予定を、サマリー表示用の予定データへ変換する
+ *
+ * @param {object} item - findSimilarEvents が返した予定（{ id, title, start, end }）
+ * @returns {object} formatEventSummary へ渡せる予定データ
+ */
+const toSummaryEvent = (item) => {
+  if (item?.start?.date) {
+    return { title: item.title, allDay: true, date: item.start.date };
+  }
+  return { title: item.title, allDay: false, startDateTime: item?.start?.dateTime ?? null };
+};
+
+/**
+ * 似た予定が見つかったときの確認用 Block Kit を構築する
+ * 新しい予定と、すでに登録済みの似た予定を並べ、3つの選択肢ボタンを出す
+ *
+ * @param {object} event - 新規登録する予定データ
+ * @param {Array<object>} similarEvents - findSimilarEvents が返した似た予定の一覧
+ * @param {object} base - ボタン value の共通情報
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildSimilarConfirmBlocks = (event, similarEvents, base) => {
+  const lines = ['⚠️ 似た予定がすでに登録されています。', `新: ${formatEventSummary(event)}`, '登録済み:'];
+  for (const item of similarEvents) {
+    lines.push(`• ${formatEventSummary(toSummaryEvent(item))}`);
+  }
+  const elements = [
+    {
+      type: 'button',
+      text: { type: 'plain_text', text: '🗑️ 前のを削除して登録', emoji: true },
+      style: 'danger',
+      action_id: ACTION_CONFIRM_REPLACE,
+      value: buildActionValue({ ...base, kind: 'confirm-similar', choice: 'replace' }),
+    },
+    {
+      type: 'button',
+      text: { type: 'plain_text', text: 'このまま登録する', emoji: true },
+      style: 'primary',
+      action_id: ACTION_CONFIRM_KEEP,
+      value: buildActionValue({ ...base, kind: 'confirm-similar', choice: 'keep' }),
+    },
+    {
+      type: 'button',
+      text: { type: 'plain_text', text: '登録しない', emoji: true },
+      action_id: ACTION_CANCEL_REGISTRATION,
+      value: buildActionValue({ ...base, kind: 'confirm-similar', choice: 'cancel' }),
+    },
+  ];
+  return [
+    { type: 'section', text: { type: 'mrkdwn', text: lines.join('\n') } },
+    { type: 'actions', elements },
+  ];
+};
+
+/**
+ * 似た予定を探す（失敗しても登録を止めない）
+ * Google カレンダーへの検索に失敗した場合は警告ログを残し、空配列を返す
+ *
+ * @param {object} params - 検索パラメータ（workspaceId, event, calendar, logger）
+ * @param {object} [deps={}] - DI用オプション（findSimilarEventsFn, calendarClient, prismaClient, env）
+ * @returns {Promise<Array<object>>} 似た予定の一覧（無ければ空配列）
+ */
+const findSimilarEventsSafe = async ({ workspaceId, event, calendar, logger }, deps = {}) => {
+  try {
+    const findFn = deps.findSimilarEventsFn ?? findSimilarEvents;
+    const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+    return await findFn(workspaceId, event, {
+      calendarClient: deps.calendarClient,
+      prismaClient: db,
+      env: deps.env,
+      googleCalendarId: calendar.googleCalendarId,
+    });
+  } catch (error) {
+    logger?.warn?.(`似た予定の確認に失敗しました（確認なしで登録を続けます）: ${error.message}`);
+    return [];
+  }
+};
+
+/**
+ * 登録完了メッセージ用の Block Kit を構築する（削除ボタン付き）
+ *
+ * @param {object} event - 正規化された予定データ
+ * @param {object} calendar - 登録先カレンダー
+ * @param {object} deletePayload - 削除ボタンに埋め込む情報
+ * @param {string} [htmlLink] - Google カレンダーのイベント URL
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildCompletionBlocks = (event, calendar, deletePayload, htmlLink) => {
+  const lines = [`✅ ${formatEventSummary(event)}`, `登録先: ${calendar.label}`];
+  if (htmlLink) {
+    lines.push(`<${htmlLink}|Google カレンダーで開く>`);
+  }
+  return [
+    { type: 'section', text: { type: 'mrkdwn', text: lines.join('\n') } },
+    {
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: '🗑️ この予定を削除する', emoji: true },
+          style: 'danger',
+          action_id: ACTION_DELETE_EVENT,
+          value: buildActionValue({ ...deletePayload, kind: 'delete-event' }),
+        },
+      ],
+    },
+  ];
+};
+
+/**
+ * 抽出済みの予定を指定カレンダーへ登録し、完了処理（記録・✅・完了通知）を行う
+ *
+ * @param {object} params - 登録パラメータ
+ * @param {string} params.workspaceId - Slack ワークスペースID
+ * @param {string} params.channelId - Slack チャンネルID
+ * @param {string} params.messageTs - 元メッセージのタイムスタンプ
+ * @param {string} params.reactorUserId - 📅 リアクションを付けたユーザーID
+ * @param {object} params.event - 正規化された予定データ
+ * @param {object} params.calendar - 登録先カレンダー
+ * @param {object} params.client - Slack WebClient
+ * @param {object} [params.logger] - ロガー
+ * @param {object} [deps={}] - DI用オプション（insertEventFn, prismaClient, calendarClient, env）
+ * @returns {Promise<object>} 登録結果（registrationId / googleEventId を含む）
+ */
+export const registerToCalendar = async (
+  { workspaceId, channelId, messageTs, reactorUserId, event, calendar, client, logger },
+  deps = {},
+) => {
+  const insertEventFn = deps.insertEventFn ?? insertEvent;
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+
+  // 1. Google カレンダーへ登録する
+  const googleEvent = await insertEventFn(workspaceId, event, {
+    calendarClient: deps.calendarClient,
+    prismaClient: db,
+    env: deps.env,
+    googleCalendarId: calendar.googleCalendarId,
+  });
+  const googleEventId = googleEvent?.id;
+  if (!googleEventId) {
+    throw new Error('Google カレンダーへの登録結果にイベントIDが含まれていません。');
+  }
+
+  // 2. 登録記録を DB へ保存する（失敗しても削除ボタン経由で削除できるよう処理は続ける）
+  let registrationId = null;
+  const model = db?.calendarEventRegistration;
+  if (model) {
+    try {
+      const record = await model.create({
+        data: {
+          workspaceId,
+          channelId,
+          messageTs,
+          googleEventId,
+          googleCalendarId: calendar.googleCalendarId,
+          title: event.title,
+          registrantUserId: reactorUserId,
+          status: 'registered',
+        },
+      });
+      registrationId = record?.id ?? null;
+    } catch (error) {
+      logger?.warn?.(`登録記録の保存に失敗しました（削除はボタン経由で可能です）: ${error.message}`);
+    }
+  }
+
+  // 3. 元メッセージへ ✅ を付与する（失敗しても登録自体は完了扱いとする）
+  try {
+    await client.reactions.add({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
+  } catch (error) {
+    logger?.warn?.(`✅ リアクションの付与に失敗しました: ${error.message}`);
+  }
+
+  // 4. スレッドへ削除ボタン付きの完了通知を投稿する
+  const deletePayload = {
+    registrationId,
+    workspaceId,
+    channelId,
+    messageTs,
+    googleEventId,
+    googleCalendarId: calendar.googleCalendarId,
+    title: event.title,
+    registrantUserId: reactorUserId,
+  };
+  await client.chat.postMessage({
+    channel: channelId,
+    thread_ts: messageTs,
+    text: `✅ ${formatEventSummary(event)} を「${calendar.label}」に登録しました。`,
+    blocks: buildCompletionBlocks(event, calendar, deletePayload, googleEvent?.htmlLink),
+  });
+
+  return { registrationId, googleEventId, calendarId: calendar.googleCalendarId };
+};
+
+/**
+ * 📅 / 📆 リアクション付与を起点とする予定登録フロー全体を実行する
+ * 重複防止・Gemini 抽出・カレンダー選択（複数ある場合）・登録・✅付与までを行う
+ *
+ * @param {object} args - Slack Bolt イベントハンドラー引数
+ * @param {object} args.event - reaction_added イベントペイロード
+ * @param {object} [args.body] - リクエストボディ全体
+ * @param {object} [args.context] - コンテキスト情報（teamId 等）
+ * @param {object} args.client - Slack WebClient
+ * @param {object} args.logger - ロガー
+ * @param {object} [deps={}] - DI用オプション（extractEventFn, getCalendarsFn, insertEventFn, prismaClient, calendarClient, env）
+ * @returns {Promise<object>} 処理結果（outcome を含む）
+ */
+export const handleReactionAdded = async ({ event, body, context, client, logger }, deps = {}) => {
+  const reaction = event?.reaction;
+  const workspaceId = context?.teamId ?? body?.team_id;
+  const channelId = event?.item?.channel;
+  const messageTs = event?.item?.ts;
+
+  // 起動トリガー以外（通常のリアクション等）は何もしない
+  if (!TRIGGER_REACTIONS.includes(reaction)) {
+    return { outcome: 'ignored-reaction' };
+  }
+  if (event?.item?.type !== 'message') {
+    return { outcome: 'ignored-item' };
+  }
+  if (!workspaceId || !channelId || !messageTs) {
+    logger?.warn?.('reaction_added: 必要な識別子（workspaceId / channel / ts）が不足しています。');
+    return { outcome: 'missing-identifiers' };
+  }
+
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+  const lockKey = buildLockKey(workspaceId, channelId, messageTs);
+  // 同一メッセージの同時処理による二重登録を防ぐ（同一プロセス内）
+  if (inFlightRegistrations.has(lockKey)) {
+    return { outcome: 'ignored-in-flight' };
+  }
+  inFlightRegistrations.add(lockKey);
+
+  try {
+    // 1. 元メッセージを取得する
+    const { message, reactions } = await fetchMessageWithReactions(client, channelId, messageTs);
+    const messageText = extractMessageText(message);
+    if (!messageText) {
+      await postThreadReply(
+        client,
+        channelId,
+        messageTs,
+        'メッセージ本文が読み取れなかったため、予定を登録できませんでした。',
+        logger,
+      );
+      return { outcome: 'empty-message' };
+    }
+
+    // 2. 重複登録を防止する（DB の有効な登録記録、または既に付与された ✅ のどちらかがあれば処理しない）
+    const existing = await findActiveRegistration(db, workspaceId, channelId, messageTs);
+    const alreadyCompleted = reactions.some((item) => item?.name === COMPLETED_REACTION);
+    if (existing || alreadyCompleted) {
+      return { outcome: 'duplicate' };
+    }
+
+    // 3. Gemini で予定を抽出する（基準日はリアクションが押された日時・JST）
+    const eventTsSeconds = Number(event?.event_ts);
+    const referenceDate = Number.isFinite(eventTsSeconds) ? new Date(eventTsSeconds * 1000) : new Date();
+    const extractEventFn = deps.extractEventFn ?? extractEventFromText;
+    let extracted;
+    try {
+      extracted = await extractEventFn(messageText, { referenceDate, env: deps.env });
+    } catch (error) {
+      logger?.error?.(error);
+      await postThreadReply(
+        client,
+        channelId,
+        messageTs,
+        `予定の読み取り中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        logger,
+      );
+      return { outcome: 'extraction-error', error };
+    }
+
+    // 予定として読み取れなかった場合はその旨をスレッドへ返す（無言にしない）
+    if (!extracted?.hasEvent) {
+      await postThreadReply(
+        client,
+        channelId,
+        messageTs,
+        'このメッセージからは予定として読み取れる日時が見つかりませんでした。日時が分かる形で投稿し直してから、再度 📅 を付けてみてください。',
+        logger,
+      );
+      return { outcome: 'no-event' };
+    }
+
+    // 4. 登録先カレンダーを取得する
+    const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
+    const calendars = await getCalendarsFn(workspaceId, db);
+    if (calendars.length === 0) {
+      await postThreadReply(
+        client,
+        channelId,
+        messageTs,
+        '連携する Google カレンダーが設定されていません。アプリのホーム画面からカレンダーを設定してから、再度 📅 を付けてください。',
+        logger,
+      );
+      return { outcome: 'no-calendar' };
+    }
+
+    // 5. カレンダーが1件なら似た予定の確認を経て登録、複数ある場合はスレッドで選択ボタンを出す
+    const reactorUserId = event?.user;
+    if (calendars.length === 1) {
+      const similar = await findSimilarEventsSafe(
+        { workspaceId, event: extracted, calendar: calendars[0], logger },
+        deps,
+      );
+      if (similar.length > 0) {
+        await client.chat.postMessage({
+          channel: channelId,
+          thread_ts: messageTs,
+          text: '似た予定がすでに登録されています。どうしますか？',
+          blocks: buildSimilarConfirmBlocks(extracted, similar, {
+            workspaceId,
+            channelId,
+            messageTs,
+            reactorUserId,
+            event: extracted,
+            calendarId: calendars[0].googleCalendarId,
+            similarEventIds: similar.map((item) => item.id),
+          }),
+        });
+        return { outcome: 'awaiting-similar-confirmation' };
+      }
+      const result = await registerToCalendar(
+        { workspaceId, channelId, messageTs, reactorUserId, event: extracted, calendar: calendars[0], client, logger },
+        deps,
+      );
+      return { outcome: 'registered', ...result };
+    }
+
+    await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: messageTs,
+      text: '登録先のカレンダーを選んでください。',
+      blocks: buildCalendarSelectBlocks(extracted, calendars, {
+        workspaceId,
+        channelId,
+        messageTs,
+        reactorUserId,
+        event: extracted,
+      }),
+    });
+    return { outcome: 'awaiting-calendar-selection' };
+  } catch (error) {
+    logger?.error?.(error);
+    await postThreadReply(
+      client,
+      channelId,
+      messageTs,
+      `予定の登録中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+      logger,
+    );
+    return { outcome: 'error', error };
+  } finally {
+    inFlightRegistrations.delete(lockKey);
+  }
+};
+
+/**
+ * カレンダー選択ボタン押下時の処理
+ * 選択されたカレンダーへ登録し、選択メッセージを完了表示に差し替える
+ *
+ * @param {object} args - Slack Bolt アクションハンドラー引数
+ * @param {Function} args.ack - 3秒以内の応答用
+ * @param {object} args.body - アクションのペイロード
+ * @param {object} args.client - Slack WebClient
+ * @param {Function} [args.respond] - 元メッセージ差し替え用
+ * @param {object} args.logger - ロガー
+ * @param {object} [deps={}] - DI用オプション（registerFn, getCalendarsFn, prismaClient, calendarClient, env）
+ * @returns {Promise<object>} 処理結果
+ */
+export const handleSelectCalendar = async ({ ack, body, client, respond, logger }, deps = {}) => {
+  await ack();
+  const value = parseActionValue(body?.actions?.[0]?.value ?? '');
+  if (value?.kind !== 'select-calendar' || !value?.event || !value?.calendarId) {
+    await respond?.({
+      text: '選択内容を読み取れませんでした。元メッセージへ再度 📅 を付けてみてください。',
+      replace_original: false,
+    });
+    return { outcome: 'invalid-value' };
+  }
+
+  try {
+    const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+    const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
+    const calendars = await getCalendarsFn(value.workspaceId, db);
+    const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
+    if (!calendar) {
+      await respond?.({
+        text: '選択されたカレンダーが見つかりませんでした。設定を確認してから再度お試しください。',
+        replace_original: false,
+      });
+      return { outcome: 'calendar-not-found' };
+    }
+
+    const registerFn = deps.registerFn ?? registerToCalendar;
+    // 選択先に似た予定があれば、登録前に確認ボタンを出して選んでもらう
+    const similar = await findSimilarEventsSafe(
+      { workspaceId: value.workspaceId, event: value.event, calendar, logger },
+      deps,
+    );
+    if (similar.length > 0) {
+      await respond?.({
+        text: '似た予定がすでに登録されています。どうしますか？',
+        blocks: buildSimilarConfirmBlocks(value.event, similar, {
+          workspaceId: value.workspaceId,
+          channelId: value.channelId,
+          messageTs: value.messageTs,
+          reactorUserId: value.reactorUserId,
+          event: value.event,
+          calendarId: calendar.googleCalendarId,
+          similarEventIds: similar.map((item) => item.id),
+        }),
+        replace_original: true,
+      });
+      return { outcome: 'awaiting-similar-confirmation', calendarId: calendar.googleCalendarId };
+    }
+
+    await registerFn(
+      {
+        workspaceId: value.workspaceId,
+        channelId: value.channelId,
+        messageTs: value.messageTs,
+        reactorUserId: value.reactorUserId,
+        event: value.event,
+        calendar,
+        client,
+        logger,
+      },
+      deps,
+    );
+
+    await respond?.({
+      text: `✅ ${formatEventSummary(value.event)} を「${calendar.label}」に登録しました。`,
+      replace_original: true,
+    });
+    return { outcome: 'registered', calendarId: calendar.googleCalendarId };
+  } catch (error) {
+    logger?.error?.(error);
+    await respond?.({ text: `登録中にエラーが発生しました。（${error.message}）`, replace_original: false });
+    return { outcome: 'error', error };
+  }
+};
+
+/**
+ * 似た予定の確認ボタン押下時の処理（MC-06）
+ * 「🗑️ 前のを削除して登録」: 似た予定を削除してから新規登録する（📅 を付けた本人または Primary Owner のみ）
+ * 「このまま登録する」: 似た予定を残したまま新規登録する
+ * 「登録しない」: 登録を中止する
+ *
+ * @param {object} args - Slack Bolt アクションハンドラー引数
+ * @param {Function} args.ack - 3秒以内の応答用
+ * @param {object} args.body - アクションのペイロード
+ * @param {object} args.client - Slack WebClient
+ * @param {Function} [args.respond] - 元メッセージ差し替え用
+ * @param {object} args.logger - ロガー
+ * @param {object} [deps={}] - DI用オプション（registerFn, deleteEventFn, getCalendarsFn, prismaClient, calendarClient, env）
+ * @returns {Promise<object>} 処理結果
+ */
+export const handleSimilarConfirmation = async ({ ack, body, client, respond, logger }, deps = {}) => {
+  await ack();
+  const clickerUserId = body?.user?.id;
+  const value = parseActionValue(body?.actions?.[0]?.value ?? '');
+  if (value?.kind !== 'confirm-similar' || !value?.event || !value?.calendarId || !value?.choice) {
+    await respond?.({
+      text: '確認内容を読み取れませんでした。元メッセージへ再度 📅 を付けてみてください。',
+      replace_original: false,
+    });
+    return { outcome: 'invalid-value' };
+  }
+
+  if (value.choice === 'cancel') {
+    await respond?.({ text: '登録を中止しました。', replace_original: true });
+    return { outcome: 'cancelled' };
+  }
+
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+  const getCalendarsFn = deps.getCalendarsFn ?? getWorkspaceCalendars;
+  const calendars = await getCalendarsFn(value.workspaceId, db);
+  const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
+  if (!calendar) {
+    await respond?.({
+      text: '登録先のカレンダーが見つかりませんでした。設定を確認してから再度お試しください。',
+      replace_original: false,
+    });
+    return { outcome: 'calendar-not-found' };
+  }
+
+  try {
+    let deletedCount = 0;
+    if (value.choice === 'replace') {
+      // 前の予定を削除するのは、📅 を付けた本人またはワークスペース管理者（Primary Owner）のみ
+      const isReactor = clickerUserId && clickerUserId === value.reactorUserId;
+      const isOwner = !isReactor && clickerUserId ? await isPrimaryOwner(client, clickerUserId, logger) : false;
+      if (!isReactor && !isOwner) {
+        await respond?.({
+          text: '前の予定を削除できるのは、📅 を付けた本人またはワークスペース管理者です。',
+          response_type: 'ephemeral',
+          replace_original: false,
+        });
+        return { outcome: 'forbidden' };
+      }
+
+      const deleteEventFn = deps.deleteEventFn ?? deleteEvent;
+      const deletedIds = [];
+      for (const oldEventId of value.similarEventIds ?? []) {
+        await deleteEventFn(value.workspaceId, oldEventId, {
+          calendarClient: deps.calendarClient,
+          prismaClient: db,
+          env: deps.env,
+          googleCalendarId: value.calendarId,
+        });
+        deletedIds.push(oldEventId);
+      }
+      deletedCount = deletedIds.length;
+
+      // 旧予定にひも付く登録記録があれば削除済みにし、旧メッセージの ✅ を外す（失敗しても登録は続ける）
+      const model = db?.calendarEventRegistration;
+      if (model && deletedIds.length > 0 && typeof model.findMany === 'function') {
+        try {
+          const oldRecords = await model.findMany({ where: { googleEventId: { in: deletedIds } } });
+          for (const record of oldRecords) {
+            try {
+              if (record.status === 'registered') {
+                await model.update({ where: { id: record.id }, data: { status: 'deleted' } });
+              }
+              await client.reactions.remove({
+                channel: record.channelId,
+                timestamp: record.messageTs,
+                name: COMPLETED_REACTION,
+              });
+            } catch (error) {
+              logger?.warn?.(`旧予定の後始末に失敗しました: ${error.message}`);
+            }
+          }
+        } catch (error) {
+          logger?.warn?.(`旧登録記録の確認に失敗しました: ${error.message}`);
+        }
+      }
+    }
+
+    const registerFn = deps.registerFn ?? registerToCalendar;
+    await registerFn(
+      {
+        workspaceId: value.workspaceId,
+        channelId: value.channelId,
+        messageTs: value.messageTs,
+        reactorUserId: value.reactorUserId,
+        event: value.event,
+        calendar,
+        client,
+        logger,
+      },
+      deps,
+    );
+
+    const replacedNote = value.choice === 'replace' ? `（似た予定 ${deletedCount} 件を削除しました）` : '';
+    await respond?.({
+      text: `✅ ${formatEventSummary(value.event)} を「${calendar.label}」に登録しました。${replacedNote}`,
+      replace_original: true,
+    });
+    return { outcome: value.choice === 'replace' ? 'replaced' : 'registered', calendarId: calendar.googleCalendarId };
+  } catch (error) {
+    logger?.error?.(error);
+    await respond?.({ text: `登録中にエラーが発生しました。（${error.message}）`, replace_original: false });
+    return { outcome: 'error', error };
+  }
+};
+
+/**
+ * 指定ユーザーがワークスペースの Primary Owner かどうかを判定する
+ *
+ * @param {object} client - Slack WebClient
+ * @param {string} userId - 判定対象の Slack ユーザーID
+ * @param {object} [logger] - ロガー
+ * @returns {Promise<boolean>} Primary Owner であれば true
+ */
+export const isPrimaryOwner = async (client, userId, logger) => {
+  try {
+    const response = await client.users.info({ user: userId });
+    return response?.user?.is_primary_owner === true;
+  } catch (error) {
+    logger?.warn?.(`Primary Owner の確認に失敗しました: ${error.message}`);
+    return false;
+  }
+};
+
+/**
+ * 予定削除ボタン押下時の処理（MC-05）
+ * 登録者本人またはワークスペース管理者（Primary Owner）のみ削除できる
+ *
+ * @param {object} args - Slack Bolt アクションハンドラー引数
+ * @param {Function} args.ack - 3秒以内の応答用
+ * @param {object} args.body - アクションのペイロード
+ * @param {object} args.client - Slack WebClient
+ * @param {Function} [args.respond] - 元メッセージ差し替え用
+ * @param {object} args.logger - ロガー
+ * @param {object} [deps={}] - DI用オプション（deleteEventFn, prismaClient, calendarClient, env）
+ * @returns {Promise<object>} 処理結果
+ */
+export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, deps = {}) => {
+  await ack();
+  const clickerUserId = body?.user?.id;
+  const value = parseActionValue(body?.actions?.[0]?.value ?? '');
+  if (value?.kind !== 'delete-event' || !value?.googleEventId || !value?.googleCalendarId) {
+    await respond?.({ text: '削除対象を読み取れませんでした。', replace_original: false });
+    return { outcome: 'invalid-value' };
+  }
+
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+
+  // 登録記録が残っている場合はそちらを正とし、無ければボタン内の情報で削除する
+  let registration = null;
+  if (value.registrationId && db?.calendarEventRegistration) {
+    registration = await db.calendarEventRegistration.findUnique({ where: { id: value.registrationId } });
+  }
+  const registrantUserId = registration?.registrantUserId ?? value.registrantUserId;
+  const title = registration?.title ?? value.title ?? '予定';
+  const googleEventId = registration?.googleEventId ?? value.googleEventId;
+  const googleCalendarId = registration?.googleCalendarId ?? value.googleCalendarId;
+  const workspaceId = registration?.workspaceId ?? value.workspaceId;
+  const channelId = registration?.channelId ?? value.channelId;
+  const messageTs = registration?.messageTs ?? value.messageTs;
+
+  // 削除権限: 登録者本人、またはワークスペース管理者（Primary Owner）のみ
+  const isRegistrant = clickerUserId && clickerUserId === registrantUserId;
+  const isOwner = clickerUserId ? await isPrimaryOwner(client, clickerUserId, logger) : false;
+  if (!isRegistrant && !isOwner) {
+    await respond?.({
+      text: 'この予定を削除できるのは、登録した本人またはワークスペース管理者です。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
+
+  try {
+    const deleteEventFn = deps.deleteEventFn ?? deleteEvent;
+    await deleteEventFn(workspaceId, googleEventId, {
+      calendarClient: deps.calendarClient,
+      prismaClient: db,
+      env: deps.env,
+      googleCalendarId,
+    });
+
+    // 登録記録を削除済みに更新する（削除後に同じメッセージへ再度 📅 を付けると再登録できる）
+    if (registration && db?.calendarEventRegistration) {
+      await db.calendarEventRegistration.update({
+        where: { id: registration.id },
+        data: { status: 'deleted' },
+      });
+    }
+
+    // 元メッセージの ✅ を外す（失敗しても削除自体は完了扱いとする）
+    try {
+      await client.reactions.remove({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
+    } catch (error) {
+      logger?.warn?.(`✅ リアクションの除去に失敗しました: ${error.message}`);
+    }
+
+    await respond?.({ text: `🗑️ 「${title}」をカレンダーから削除しました。`, replace_original: true });
+    return { outcome: 'deleted', googleEventId };
+  } catch (error) {
+    logger?.error?.(error);
+    await respond?.({ text: `削除中にエラーが発生しました。（${error.message}）`, replace_original: false });
+    return { outcome: 'error', error };
+  }
+};

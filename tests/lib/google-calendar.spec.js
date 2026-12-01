@@ -3,7 +3,10 @@ import { describe, it, mock } from 'node:test';
 import {
   buildGoogleEventResource,
   createCalendarClient,
+  deleteEvent,
+  findSimilarEvents,
   getUpcomingEvents,
+  getWorkspaceCalendars,
   insertEvent,
 } from '../../lib/google-calendar.js';
 
@@ -55,6 +58,37 @@ describe('google-calendar', () => {
     assert.strictEqual(resource.start.dateTime, '2026-11-15T14:00:00+09:00');
     assert.strictEqual(resource.start.timeZone, 'Asia/Tokyo');
     assert.ok(resource.end.dateTime);
+  });
+
+  it('should include location and description in a timed event resource', () => {
+    const resource = buildGoogleEventResource({
+      title: 'ダンスバトル',
+      allDay: false,
+      startDateTime: '2026-11-28T12:00:00+09:00',
+      endDateTime: '2026-11-28T13:00:00+09:00',
+      location: '公民館',
+      description: '持ち物：上履き',
+    });
+
+    assert.strictEqual(resource.location, '公民館');
+    assert.strictEqual(resource.description, '持ち物：上履き');
+  });
+
+  it('should include location in an all-day event resource and omit it when not provided', () => {
+    const withLocation = buildGoogleEventResource({
+      title: '文化祭',
+      allDay: true,
+      date: '2026-12-01',
+      location: '体育館',
+    });
+    assert.strictEqual(withLocation.location, '体育館');
+
+    const withoutLocation = buildGoogleEventResource({
+      title: '文化祭',
+      allDay: true,
+      date: '2026-12-01',
+    });
+    assert.strictEqual(withoutLocation.location, undefined);
   });
 
   it('should insert single event using workspace calendar config', async () => {
@@ -132,5 +166,256 @@ describe('google-calendar', () => {
     const listArgs = listMock.mock.calls[0].arguments[0];
     assert.strictEqual(listArgs.timeMin, '2026-11-13T00:00:00+09:00');
     assert.strictEqual(listArgs.timeMax, '2026-11-13T23:59:59+09:00');
+  });
+
+  it('should insert an event into the specified calendar when googleCalendarId is given', async () => {
+    const insertMock = mock.fn(async (params) => ({
+      data: { id: 'evt_9', summary: params.requestBody.summary },
+    }));
+    const fakeCalendar = { events: { insert: insertMock } };
+    // 既定設定が無くても上書き指定があれば登録できること
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => null),
+      },
+    };
+
+    const result = await insertEvent(
+      'T100',
+      { title: '締め切り', allDay: true, date: '2026-11-20' },
+      {
+        calendarClient: fakeCalendar,
+        prismaClient: fakePrisma,
+        googleCalendarId: 'other-cal@group.calendar.google.com',
+      },
+    );
+
+    assert.strictEqual(result.id, 'evt_9');
+    assert.strictEqual(insertMock.mock.calls[0].arguments[0].calendarId, 'other-cal@group.calendar.google.com');
+    assert.strictEqual(fakePrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
+  });
+
+  it('should delete an event from the specified calendar', async () => {
+    const deleteMock = mock.fn(async () => ({ data: {} }));
+    const fakeCalendar = { events: { delete: deleteMock } };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const result = await deleteEvent('T100', 'evt_1', {
+      calendarClient: fakeCalendar,
+      prismaClient: fakePrisma,
+      googleCalendarId: 'team-cal@group.calendar.google.com',
+    });
+
+    assert.deepEqual(result, {});
+    assert.strictEqual(deleteMock.mock.calls[0].arguments[0].calendarId, 'team-cal@group.calendar.google.com');
+    assert.strictEqual(deleteMock.mock.calls[0].arguments[0].eventId, 'evt_1');
+  });
+
+  it('should find overlapping events with the same title', async () => {
+    const listMock = mock.fn(async () => ({
+      data: {
+        items: [
+          {
+            id: 'old_1',
+            summary: 'ダンスバトル',
+            start: { dateTime: '2026-11-28T12:00:00+09:00' },
+            end: { dateTime: '2026-11-28T13:00:00+09:00' },
+          },
+          {
+            id: 'other_1',
+            summary: '別の会議',
+            start: { dateTime: '2026-11-28T12:00:00+09:00' },
+            end: { dateTime: '2026-11-28T13:00:00+09:00' },
+          },
+        ],
+      },
+    }));
+    const fakeCalendar = { events: { list: listMock } };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const similar = await findSimilarEvents(
+      'T100',
+      {
+        title: 'ダンスバトル',
+        allDay: false,
+        startDateTime: '2026-11-28T12:00:00+09:00',
+        endDateTime: '2026-11-28T13:00:00+09:00',
+      },
+      { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+    );
+
+    assert.strictEqual(similar.length, 1);
+    assert.strictEqual(similar[0].id, 'old_1');
+    assert.strictEqual(similar[0].title, 'ダンスバトル');
+    const listArgs = listMock.mock.calls[0].arguments[0];
+    assert.strictEqual(listArgs.timeMin, '2026-11-28T12:00:00+09:00');
+    assert.strictEqual(listArgs.timeMax, '2026-11-28T13:00:00+09:00');
+  });
+
+  it('should match titles ignoring full-width differences and return nothing when titles differ', async () => {
+    const listMock = mock.fn(async () => ({
+      data: {
+        items: [
+          {
+            id: 'old_1',
+            summary: 'ダンスバトル ',
+            start: { dateTime: '2026-11-28T12:00:00+09:00' },
+            end: { dateTime: '2026-11-28T13:00:00+09:00' },
+          },
+        ],
+      },
+    }));
+    const fakeCalendar = { events: { list: listMock } };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const matched = await findSimilarEvents(
+      'T100',
+      {
+        title: 'ダンスバトル',
+        allDay: false,
+        startDateTime: '2026-11-28T12:00:00+09:00',
+        endDateTime: '2026-11-28T13:00:00+09:00',
+      },
+      { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+    );
+    assert.strictEqual(matched.length, 1);
+
+    const notMatched = await findSimilarEvents(
+      'T100',
+      {
+        title: 'ダンスバトルの練習',
+        allDay: false,
+        startDateTime: '2026-11-28T12:00:00+09:00',
+        endDateTime: '2026-11-28T13:00:00+09:00',
+      },
+      { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+    );
+    assert.strictEqual(notMatched.length, 0);
+  });
+
+  it('should search the whole day for all-day events', async () => {
+    const listMock = mock.fn(async () => ({ data: { items: [] } }));
+    const fakeCalendar = { events: { list: listMock } };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    await findSimilarEvents(
+      'T100',
+      { title: '文化祭', allDay: true, date: '2026-12-01' },
+      { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+    );
+
+    const listArgs = listMock.mock.calls[0].arguments[0];
+    assert.strictEqual(listArgs.timeMin, '2026-12-01T00:00:00+09:00');
+    assert.strictEqual(listArgs.timeMax, '2026-12-02T00:00:00+09:00');
+  });
+
+  it('should treat already-deleted events as success (404)', async () => {
+    const deleteMock = mock.fn(async () => {
+      const err = new Error('Not Found');
+      err.code = 404;
+      throw err;
+    });
+    const fakeCalendar = { events: { delete: deleteMock } };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const result = await deleteEvent('T100', 'evt_gone', {
+      calendarClient: fakeCalendar,
+      prismaClient: fakePrisma,
+      googleCalendarId: 'team-cal@group.calendar.google.com',
+    });
+
+    assert.deepEqual(result, { alreadyDeleted: true });
+  });
+
+  it('should return workspace_calendars rows ordered with the default first', async () => {
+    const fakePrisma = {
+      workspaceCalendar: {
+        findMany: mock.fn(async () => [
+          { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: true },
+          { googleCalendarId: 'cal-b@group.calendar.google.com', label: '部活', isDefault: false },
+        ]),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'legacy@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const calendars = await getWorkspaceCalendars('T100', fakePrisma);
+
+    assert.strictEqual(calendars.length, 2);
+    assert.strictEqual(calendars[0].label, '全体行事');
+    // 新テーブルに登録がある場合は従来の単一設定は使わない
+    assert.strictEqual(fakePrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
+  });
+
+  it('should fall back to the legacy single calendar config when no rows exist', async () => {
+    const fakePrisma = {
+      workspaceCalendar: {
+        findMany: mock.fn(async () => []),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'legacy@group.calendar.google.com',
+        })),
+      },
+    };
+
+    const calendars = await getWorkspaceCalendars('T100', fakePrisma);
+
+    assert.deepEqual(calendars, [
+      { googleCalendarId: 'legacy@group.calendar.google.com', label: '既定のカレンダー', isDefault: true },
+    ]);
+  });
+
+  it('should return an empty list when no calendar is configured', async () => {
+    const fakePrisma = {
+      workspaceCalendar: {
+        findMany: mock.fn(async () => []),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => null),
+      },
+    };
+
+    assert.deepEqual(await getWorkspaceCalendars('T100', fakePrisma), []);
   });
 });
