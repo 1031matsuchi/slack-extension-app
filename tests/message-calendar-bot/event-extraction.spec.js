@@ -389,4 +389,21 @@ describe('message-calendar-bot event extraction', () => {
 
     assert.strictEqual(summary, '📅 文化祭（2026-12-01 終日）');
   });
+
+  it('should reject with a timeout error when extraction hangs, within the shared budget', async () => {
+    // signal を無視して永遠に返さない抽出関数でも、抽出全体の予算で打ち切れること
+    const hangingExtract = () => new Promise(() => {});
+
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        extractEventFromText('11/28日 12時〜13時 ダンスバトル 場所：公民館', {
+          referenceDate: new Date('2026-11-27T12:16:00+09:00'),
+          extractFn: hangingExtract,
+          timeoutMs: 50,
+        }),
+      /タイムアウトしました（0秒）/,
+    );
+    assert(Date.now() - startedAt < 2000);
+  });
 });

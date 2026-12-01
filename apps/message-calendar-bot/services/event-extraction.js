@@ -1,4 +1,9 @@
-import { extractEventFromMessage, isMockGeminiEnabled } from '../../../lib/gemini.js';
+import {
+  createGeminiTimeoutError,
+  extractEventFromMessage,
+  isMockGeminiEnabled,
+  resolveGeminiTimeoutMs,
+} from '../../../lib/gemini.js';
 
 // Gemini へ渡す抽出結果の取り決め（Structured Outputs ではなく JSON 指示 + こちら側での検証とする）
 // - hasEvent: メッセージが予定・締め切り等の日時情報を含むかどうか
@@ -239,11 +244,14 @@ const findExplicitDateMismatch = (messageText, event) => {
 /**
  * Slack メッセージ本文から予定情報を抽出する
  * Gemini 呼び出し（lib/gemini.js）と正規化を組み合わせた、Bot 側の入口関数
+ * 抽出は最大2回呼ぶ（初回＋日付の再抽出）ため、1回ごとの制限ではなく抽出全体で1つの予算
+ * （既定30秒・`GEMINI_TIMEOUT_MS` で変更可能）を共有し、予算切れはタイムアウトエラーとして返す
  *
  * @param {string} messageText - 解析対象の Slack メッセージ本文
- * @param {object} [options={}] - DI用オプション（referenceDate, env, mockGemini, extractFn）
+ * @param {object} [options={}] - DI用オプション（referenceDate, env, mockGemini, extractFn, timeoutMs）
  * @param {Date} [options.referenceDate] - 相対日付の基準日（既定: 現在日時）
  * @param {Function} [options.extractFn] - Gemini 呼び出し関数の差し替え（テスト用）
+ * @param {number} [options.timeoutMs] - 抽出全体の制限時間（ミリ秒）。未指定時は env.GEMINI_TIMEOUT_MS → 既定30秒
  * @returns {Promise<object>} 正規化された予定データ
  */
 export const extractEventFromText = async (messageText, options = {}) => {
@@ -251,44 +259,83 @@ export const extractEventFromText = async (messageText, options = {}) => {
     throw new Error('解析対象のメッセージが空です。');
   }
 
+  const env = options.env ?? process.env;
   const referenceDate = options.referenceDate ?? new Date();
   const prompt = buildExtractionPrompt(messageText.trim(), referenceDate);
   const extractFn = options.extractFn ?? extractEventFromMessage;
 
-  const raw = await extractFn(messageText.trim(), {
-    ...options,
-    prompt,
-  });
+  // 初回と再抽出で別々の制限を付けると最悪 2 倍の時間固まるため、1つのタイマーで全体を区切る
+  const timeoutMs = resolveGeminiTimeoutMs(env, options);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
 
-  let normalized = normalizeExtractedEvent(raw);
-
-  // モックモード（MOCK_GEMINI=true）は固定ダミー（2026-12-01）を返すため、日付の照合・再抽出は行わない
-  // （モックは登録の流れの確認用であり、AI の読み間違いは起きないため）
-  const mockEnabled = isMockGeminiEnabled(options.env ?? process.env, options);
-  let mismatch = mockEnabled ? null : findExplicitDateMismatch(messageText.trim(), normalized);
-
-  // 日付の食い違いがあった場合は1回だけ抽出し直す。2回目はメッセージの日付を明示して指示する
-  // （AI の出力は毎回少し変わるため、同じプロンプトの再送ではなく日付を指定した修正指示を付ける）
-  if (mismatch) {
-    const retryPrompt =
-      `${prompt}\n\n【修正指示】前回の抽出で日付を間違えました。` +
-      `メッセージに書かれた日付は ${mismatch.explicitMonth}/${mismatch.explicitDay} です。` +
-      'この日付をそのまま使って、もう一度抽出してください。';
-    const retryRaw = await extractFn(messageText.trim(), {
-      ...options,
-      prompt: retryPrompt,
+  // 抽出関数は signal を無視する実装の可能性もあるため、こちら側でも予算切れで打ち切る
+  const withSharedTimeout = (promise) => {
+    let onAbort;
+    const timeoutPromise = new Promise((_, reject) => {
+      if (controller.signal.aborted) {
+        reject(createGeminiTimeoutError(timeoutMs));
+        return;
+      }
+      onAbort = () => reject(createGeminiTimeoutError(timeoutMs));
+      controller.signal.addEventListener('abort', onAbort, { once: true });
     });
-    normalized = normalizeExtractedEvent(retryRaw);
-    mismatch = findExplicitDateMismatch(messageText.trim(), normalized);
-  }
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (onAbort) {
+        controller.signal.removeEventListener('abort', onAbort);
+      }
+    });
+  };
 
-  // それでも食い違う場合は、誤った日付で登録しないようエラーにする
-  if (mismatch) {
-    throw new Error(
-      `メッセージの日付（${mismatch.explicitMonth}/${mismatch.explicitDay}）と抽出結果の日付（${mismatch.month}/${mismatch.day}）が一致しません。`,
+  try {
+    const raw = await withSharedTimeout(
+      extractFn(messageText.trim(), {
+        ...options,
+        prompt,
+        signal: controller.signal,
+        timeoutMs,
+      }),
     );
+
+    let normalized = normalizeExtractedEvent(raw);
+
+    // モックモード（MOCK_GEMINI=true）は固定ダミー（2026-12-01）を返すため、日付の照合・再抽出は行わない
+    // （モックは登録の流れの確認用であり、AI の読み間違いは起きないため）
+    const mockEnabled = isMockGeminiEnabled(env, options);
+    let mismatch = mockEnabled ? null : findExplicitDateMismatch(messageText.trim(), normalized);
+
+    // 日付の食い違いがあった場合は1回だけ抽出し直す。2回目はメッセージの日付を明示して指示する
+    // （AI の出力は毎回少し変わるため、同じプロンプトの再送ではなく日付を指定した修正指示を付ける）
+    if (mismatch) {
+      const retryPrompt =
+        `${prompt}\n\n【修正指示】前回の抽出で日付を間違えました。` +
+        `メッセージに書かれた日付は ${mismatch.explicitMonth}/${mismatch.explicitDay} です。` +
+        'この日付をそのまま使って、もう一度抽出してください。';
+      const retryRaw = await withSharedTimeout(
+        extractFn(messageText.trim(), {
+          ...options,
+          prompt: retryPrompt,
+          signal: controller.signal,
+          timeoutMs,
+        }),
+      );
+      normalized = normalizeExtractedEvent(retryRaw);
+      mismatch = findExplicitDateMismatch(messageText.trim(), normalized);
+    }
+
+    // それでも食い違う場合は、誤った日付で登録しないようエラーにする
+    if (mismatch) {
+      throw new Error(
+        `メッセージの日付（${mismatch.explicitMonth}/${mismatch.explicitDay}）と抽出結果の日付（${mismatch.month}/${mismatch.day}）が一致しません。`,
+      );
+    }
+    return normalized;
+  } finally {
+    clearTimeout(timer);
   }
-  return normalized;
 };
 
 /**
