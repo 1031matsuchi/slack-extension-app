@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>【バックエンド検証用】年間行事予定インポーター</title>
+    <!-- Excel 読み取りテスト用 SheetJS CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <style>
+      body { font-family: sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; line-height: 1.5; }
+      .box { border: 1px solid #ccc; border-radius: 6px; padding: 16px; margin-bottom: 16px; }
+      label { display: block; font-weight: bold; margin-top: 10px; }
+      input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; }
+      button { margin-top: 12px; padding: 10px 16px; cursor: pointer; }
+      pre { background: #f4f4f4; padding: 12px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; }
+      .ok { color: #16a34a; font-weight: bold; }
+      .ng { color: #dc2626; font-weight: bold; }
+    </style>
+  </head>
+  <body>
+    <h1>バックエンド検証用テスト画面（code.gs 確認用）</h1>
+    <p>※ メンバー A 担当の index.html と競合させないためのバックエンドテスト用 HTML です（GAS テスト時は index.html 欄へ貼り付けて使用）。</p>
+
+    <div class="box">
+      <label for="passcode">パスコード</label>
+      <input type="password" id="passcode" value="test0000" />
+
+      <label for="calendar-id">カレンダー ID（テスト用は primary 等）</label>
+      <input type="text" id="calendar-id" value="primary" />
+
+      <label for="excel-file">架空テスト用 Excel (.xlsx) ※任意</label>
+      <input type="file" id="excel-file" accept=".xlsx, .xls" />
+
+      <div>
+        <button type="button" id="btn-excel" onclick="runWithExcel()">選択した Excel でテスト実行</button>
+        <button type="button" id="btn-sample" onclick="runWithSampleData()">架空サンプル配列で即テスト実行</button>
+      </div>
+    </div>
+
+    <div class="box">
+      <div>ステータス: <span id="status-text">待機中</span></div>
+      <h3>サーバー戻り値（JSON）</h3>
+      <pre id="result-json">{}</pre>
+    </div>
+
+    <script>
+      /**
+       * 選択された Excel ファイルを読み取って importCalendarEvents を実行する
+       */
+      async function runWithExcel() {
+        const fileInput = document.getElementById('excel-file');
+        const file = fileInput.files[0];
+        if (!file) {
+          setStatus('Excel ファイルを選択してください（または「架空サンプル配列で即テスト実行」を押してください）', false);
+          return;
+        }
+
+        try {
+          const sheetData = await parseExcel(file);
+          callBackend(sheetData);
+        } catch (err) {
+          setStatus('Excel 読取エラー: ' + err.message, false);
+        }
+      }
+
+      /**
+       * Excel を使わずに完全な架空データ配列で即座に code.gs をテストする
+       */
+      function runWithSampleData() {
+        const dummySheetData = [
+          ['日付', '行事名', '対象・備考'],
+          ['4/8', '【架空】テスト始業式', '全学年'],
+          ['5月1日〜5月2日', '【架空】テスト研修旅行', '2年生']
+        ];
+        callBackend(dummySheetData);
+      }
+
+      /**
+       * code.gs の importCalendarEvents(payload) を呼び出す
+       * @param {Array<Array<*>>} sheetData
+       */
+      function callBackend(sheetData) {
+        const passcode = document.getElementById('passcode').value.trim();
+        const calendarId = document.getElementById('calendar-id').value.trim();
+
+        setButtonsDisabled(true);
+        setStatus('実行中...', true);
+        document.getElementById('result-json').textContent = '送信データ行数: ' + sheetData.length + ' 行\n処理待ち...';
+
+        const payload = {
+          passcode: passcode,
+          calendarId: calendarId,
+          sheetData: sheetData
+        };
+
+        if (typeof google !== 'undefined' && google.script && google.script.run) {
+          google.script.run
+            .withSuccessHandler(function (res) {
+              setButtonsDisabled(false);
+              setStatus(res && res.success ? '成功: ' + res.message : '失敗: ' + (res && res.message), Boolean(res && res.success));
+              document.getElementById('result-json').textContent = JSON.stringify(res, null, 2);
+            })
+            .withFailureHandler(function (err) {
+              setButtonsDisabled(false);
+              setStatus('GAS 通信エラー: ' + (err && err.message ? err.message : String(err)), false);
+              document.getElementById('result-json').textContent = String(err && err.stack ? err.stack : err);
+            })
+            .importCalendarEvents(payload);
+        } else {
+          // ローカルブラウザプレビュー時のフォールバック
+          console.log('ローカルテスト送信 payload:', payload);
+          setTimeout(function () {
+            setButtonsDisabled(false);
+            setStatus('ローカル画面確認 OK（GAS 環境外のためサーバー送信はスキップ）', true);
+            document.getElementById('result-json').textContent = JSON.stringify({
+              note: 'ローカルブラウザ単体確認モードのため、送信される payload を表示しています。',
+              payload: payload
+            }, null, 2);
+          }, 300);
+        }
+      }
+
+      /**
+       * SheetJS で Excel 先頭シートを二次元配列に変換する
+       * @param {File} file
+       * @returns {Promise<Array<Array<*>>>}
+       */
+      function parseExcel(file) {
+        return new Promise(function (resolve, reject) {
+          if (typeof XLSX === 'undefined') {
+            reject(new Error('SheetJS が読み込まれていません。'));
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = function (e) {
+            try {
+              const workbook = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
+              const firstSheet = workbook.SheetNames[0];
+              if (!firstSheet) {
+                resolve([]);
+                return;
+              }
+              resolve(XLSX.utils.sheet_to_json(workbook.Sheets[firstSheet], { header: 1, blankrows: false }));
+            } catch (err) {
+              reject(err);
+            }
+          };
+          reader.onerror = function () {
+            reject(new Error('ファイル読み込みに失敗しました。'));
+          };
+          reader.readAsArrayBuffer(file);
+        });
+      }
+
+      function setStatus(text, isOk) {
+        const el = document.getElementById('status-text');
+        el.textContent = text;
+        el.className = isOk ? 'ok' : 'ng';
+      }
+
+      function setButtonsDisabled(disabled) {
+        document.getElementById('btn-excel').disabled = disabled;
+        document.getElementById('btn-sample').disabled = disabled;
+      }
+    </script>
+  </body>
+</html>

@@ -9,7 +9,9 @@
  * Step 1 用モック切替フラグ
  * ※ Step 2 で Gemini API（gemini-3.8-flash）連携を実装する際に切り替えます。
  */
-const MOCK_MODE = true;//falseに変えると本番ロジックに切り替え
+
+const MOCK_MODE = false; // true: モック動作 / false: Gemini API連携
+const GEMINI_MODEL = 'gemini-3.8-flash';
 
 /**
  * doGet()関数（画面表示処理）
@@ -54,6 +56,13 @@ function importCalendarEvents(payload) {
     if (!payload.passcode || String(payload.passcode).trim() !== expectedPasscode) {
       return buildErrorResponse('パスコードが正しくありません。', ['Invalid passcode']);
     }
+    const geminiApiKey = props.getProperty('GEMINI_API_KEY');
+    if (!MOCK_MODE && !geminiApiKey) {
+      return buildErrorResponse(
+        'スクリプトプロパティに GEMINI_API_KEY が設定されていません。',
+        ['GEMINI_API_KEY is missing']
+      );
+    }
 
     // 3. 登録先カレンダー ID・Excel データの入力チェック
     const calendarId = typeof payload.calendarId === 'string' ? payload.calendarId.trim() : '';
@@ -81,39 +90,64 @@ function importCalendarEvents(payload) {
       );
     }
 
-    // 5. 予定の抽出（Step 1 では MOCK_MODE で固定ダミー予定を返却）
-    const eventsToRegister = MOCK_MODE ? createMockEvents() : [];
+    // 5. 予定の抽出（MOCK_MODE が false の場合は Gemini API で抽出）
+    const eventsToRegister = MOCK_MODE
+      ? createMockEvents()
+      : extractEventsWithGemini(sheetData, geminiApiKey);
 
     // 6. 抽出した予定を Google カレンダーへ一括登録
     // 1件の登録失敗で全体が止まらないよう、1件ごとに try...catch で隔離する
     const registeredEvents = [];
     const errors = [];
 
-    for (let i = 0; i < eventsToRegister.length; i++) {
+        for (let i = 0; i < eventsToRegister.length; i++) {
       const ev = eventsToRegister[i];
       try {
-        if (ev.isAllDay) {
-          calendar.createAllDayEvent(ev.title, ev.startDate);
-        } else {
-          calendar.createEvent(ev.title, ev.startDate, ev.endDate);
+        const title = typeof ev.title === 'string' ? ev.title.trim() : '';
+        if (!title) {
+          throw new Error('予定タイトルが空です');
         }
+
+        // Date型（モック）か文字列 "YYYY-MM-DD"（Gemini）かを判定して Date に変換
+        const startObj = ev.startDate instanceof Date ? ev.startDate : parseYmdDate(ev.startDate);
+        if (!startObj) {
+          throw new Error('開始日の形式が不正です: ' + ev.startDate);
+        }
+
+        const endObj = ev.endDate
+          ? ev.endDate instanceof Date
+            ? ev.endDate
+            : parseYmdDate(ev.endDate)
+          : null;
+
+        const options = ev.description ? { description: String(ev.description) } : {};
+
+        if (endObj && endObj.getTime() > startObj.getTime()) {
+          // 複数日の終日予定は、終了日が排他仕様のため +1日 した Date を渡す
+          const endExclusive = new Date(endObj.getFullYear(), endObj.getMonth(), endObj.getDate() + 1);
+          calendar.createAllDayEvent(title, startObj, endExclusive, options);
+        } else {
+          calendar.createAllDayEvent(title, startObj, options);
+        }
+
         registeredEvents.push({
-          title: ev.title,
-          startDate: Utilities.formatDate(ev.startDate, 'Asia/Tokyo', 'yyyy-MM-dd')
+          title: title,
+          startDate: Utilities.formatDate(startObj, 'Asia/Tokyo', 'yyyy-MM-dd')
         });
       } catch (insertErr) {
         errors.push({
-          title: ev.title,
+          title: ev && ev.title ? ev.title : '(名称不明)',
           reason: insertErr.message
         });
       }
     }
 
+    const modeLabel = MOCK_MODE ? 'モック疎通成功' : 'AI抽出登録完了';
     return {
       success: errors.length === 0,
       message:
         errors.length === 0
-          ? `予定の登録が完了しました（Excel 読取: ${sheetData.length} 行 / モック疎通成功）。`
+          ? `予定の登録が完了しました（Excel 読取: ${sheetData.length} 行 / ${modeLabel}）。`
           : '一部の予定登録に失敗しました。エラー詳細を確認してください。',
       summary: {
         total: eventsToRegister.length,
@@ -171,4 +205,91 @@ function buildErrorResponse(message, reasons) {
       return { reason: reason };
     })
   };
+}
+/**
+ * Gemini API (gemini-3.8-flash) を呼び出し、Excel データから予定配列を抽出する
+ *
+ * @param {Array<Array<*>>} sheetData - Excel 先頭シートの二次元配列
+ * @param {string} apiKey - スクリプトプロパティから取得した Gemini API キー
+ * @returns {Array<Object>} 抽出された予定データの配列
+ */
+function extractEventsWithGemini(sheetData, apiKey) {
+  const url =
+    'https://generativelanguage.googleapis.com/v1beta/models/' +
+    GEMINI_MODEL +
+    ':generateContent';
+  const currentYear = new Date().getFullYear();
+  const prompt = [
+    'あなたは学校の年間行事予定Excelを解析するアシスタントです。',
+    '以下の二次元配列データから、Googleカレンダーに登録すべき行事予定をすべて抽出してください。',
+    '',
+    '【ルール】',
+    '- 年が省略されている場合（例: "4/8"）は、原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
+    '- タイトルが空の行や、単なる見出し行（「月」「行事」など）は除外すること。',
+    '- 必ず以下のJSON配列形式のみを出力すること。',
+    '',
+    '【出力JSON形式】',
+    '[',
+    '  {',
+    '    "title": "行事名（文字列）",',
+    '    "startDate": "YYYY-MM-DD",',
+    '    "endDate": "YYYY-MM-DD",',
+    '    "isAllDay": true,',
+    '    "description": "対象学年や備考など（なければ空文字）"',
+    '  }',
+    ']',
+    '',
+    '【解析対象データ（二次元配列JSON）】',
+    JSON.stringify(sheetData)
+  ].join('\n');
+  const requestBody = {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      thinkingConfig: {
+        thinkingLevel: 'minimal'
+      }
+    }
+  };
+  const response = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
+    payload: JSON.stringify(requestBody),
+    muteHttpExceptions: true
+  });
+  const statusCode = response.getResponseCode();
+  const responseText = response.getContentText();
+  if (statusCode < 200 || statusCode >= 300) {
+    throw new Error('Gemini API エラー (HTTP ' + statusCode + '): ' + responseText);
+  }
+  const parsedApiRes = JSON.parse(responseText);
+  const aiText =
+    parsedApiRes &&
+    parsedApiRes.candidates &&
+    parsedApiRes.candidates[0] &&
+    parsedApiRes.candidates[0].content &&
+    parsedApiRes.candidates[0].content.parts &&
+    parsedApiRes.candidates[0].content.parts[0] &&
+    parsedApiRes.candidates[0].content.parts[0].text;
+  if (!aiText) {
+    throw new Error('Gemini API から有効なテキストが返却されませんでした。');
+  }
+  const events = JSON.parse(aiText);
+  if (!Array.isArray(events)) {
+    throw new Error('Gemini API の応答が配列形式ではありません。');
+  }
+  return events;
+}
+/**
+ * "YYYY-MM-DD" 文字列を JST ローカルの Date オブジェクトに変換する
+ *
+ * @param {string} dateStr - "YYYY-MM-DD" 形式の文字列
+ * @returns {Date | null} 変換された Date、不正な形式なら null
+ */
+function parseYmdDate(dateStr) {
+  if (typeof dateStr !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return null;
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
 }
