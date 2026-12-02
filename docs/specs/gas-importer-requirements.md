@@ -36,10 +36,9 @@
 
 GAS 班（メンバー A・B）の要件確定に基づく詳細仕様およびフロント・サーバー間インターフェース定義です。
 
-1. **対象 Excel の実レイアウト前提**:
-   - 原則として **先頭シート**（1シート目）を対象とします。
-   - 最大ファイルサイズ上限は **5MB** とし、クライアント側（`index.html`）で SheetJS を用いて二次元配列（行データ）へパースしてからサーバーへ送信します。
-   - 表記揺れや結合セルを含む行は AI（`gemini-3.8-flash`）に構造化抽出させます。
+1. **対象ファイル・入力形式の前提**:
+   - Excel（`.xlsx` / `.xls` / `.ods`）、`.csv`、`.pdf` 等を対象とし、最大ファイルサイズ上限は **5MB** とします。
+   - ブラウザ側では文字化けの原因となるクライアントパースを行わず、ファイルを **Base64 文字列（＋MIME タイプ）のまま** サーバーへ送信し、Gemini API（`gemini-3.8-flash`）のドキュメント直接読込機能（`inlineData`）で解析・CSV 整形・予定抽出を行います。
 2. **登録前プレビュー・手動修正画面の有無**:
    - MVP（Step 1〜2）では操作をシンプルに保つため、**「アップロード → 一括登録 → 結果サマリー表示（成功件数・失敗件数・エラー詳細）」** のフローを採用します。
    - 登録後の個別修正は基本方針通り Google カレンダー側で行います。
@@ -52,10 +51,9 @@ GAS 班（メンバー A・B）の要件確定に基づく詳細仕様および�
      {
        passcode: "string",           // 簡易パスコード
        calendarId: "string",         // 登録先 Google カレンダー ID
-       sheetData: [                  // 先頭シートの行データ二次元配列
-         ["日付", "行事名", "備考"],
-         ["4/8", "始業式", "全学年"]
-       ]
+       fileBase64: "string",         // ファイル本体の Base64 文字列
+       mimeType: "string",           // ファイルの MIME タイプ（例: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet）
+       fileName: "string"            // 元のファイル名（例: schedule.xlsx）
      }
      ```
    - **戻り値**:
@@ -63,6 +61,7 @@ GAS 班（メンバー A・B）の要件確定に基づく詳細仕様および�
      {
        success: true,                // 全体処理の成否 (boolean)
        message: "string",            // 画面表示用メッセージ
+       csvText: "開始日,終了日,行事名,終日フラグ,備考\n...", // Gemini が整形した UTF-8 CSV 文字列
        summary: {
          total: 2,                   // 対象予定件数
          successCount: 2,            // 登録成功件数
