@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>行事予定カレンダー自動登録</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+
+<body class="bg-slate-50 text-slate-800 p-4 md:p-8 min-h-screen">
+  <div class="max-w-5xl mx-auto bg-white rounded-xl shadow-md p-6 border border-slate-200">
+
+    <!-- ヘッダー -->
+    <header class="mb-6 border-b pb-4">
+      <h1 class="text-2xl font-bold text-slate-900">📅 行事予定カレンダー自動登録</h1>
+      <p class="text-sm text-slate-500 mt-1">年間行事予定表（Excel / CSV / PDF / 画像）をアップロードし、AI 解析・重複チェックの結果を確認・修正して Google
+        カレンダーへ一括登録します。</p>
+    </header>
+
+    <!-- 認証・カレンダー設定 -->
+    <section class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+      <div>
+        <label for="passcodeInput" class="block text-sm font-semibold text-slate-700 mb-1">
+          簡易パスコード <span class="text-rose-500">*</span>
+        </label>
+        <input type="password" id="passcodeInput" placeholder="管理パスコードを入力"
+          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+      </div>
+      <div>
+        <label for="calendarIdInput" class="block text-sm font-semibold text-slate-700 mb-1">
+          登録先 Google カレンダー ID <span class="text-rose-500">*</span>
+        </label>
+        <input type="text" id="calendarIdInput" value="primary"
+          placeholder="例: primary または xxxx@group.calendar.google.com"
+          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+      </div>
+    </section>
+
+    <!-- ファイルアップロード -->
+    <section class="mb-6">
+      <label for="fileInput" class="block text-sm font-semibold text-slate-700 mb-2">
+        行事予定表ファイル（.xlsx / .xls / .ods / .csv / .pdf / 画像・最大 5MB）
+      </label>
+      <div class="flex flex-col sm:flex-row items-center gap-4">
+        <input type="file" id="fileInput" accept=".xlsx,.xls,.ods,.csv,.tsv,.txt,.pdf,image/*"
+          class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 border border-slate-300 rounded-lg p-1 cursor-pointer">
+        <button id="analyzeBtn" onclick="analyzeFile()"
+          class="w-full sm:w-auto px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg shadow transition-colors flex items-center justify-center shrink-0">
+          解析・重複チェックを実行
+        </button>
+      </div>
+    </section>
+
+    <!-- ステータス・重複チェックメッセージバナー -->
+    <div id="statusBanner" class="hidden mb-6 p-4 rounded-lg border text-sm font-medium"></div>
+
+    <!-- ローディング表示 -->
+    <div id="loading"
+      class="hidden my-8 text-center py-10 bg-slate-50 rounded-lg border border-dashed border-slate-300">
+      <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-indigo-600 border-t-transparent mb-2">
+      </div>
+      <p id="loadingText" class="text-sm font-medium text-slate-600">AI で解析・重複チェック中...</p>
+    </div>
+
+    <!-- 結果テーブル -->
+    <section id="resultSection" class="hidden">
+      <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
+        <h2 class="text-lg font-semibold text-slate-800">抽出・重複チェック結果</h2>
+        <div class="flex items-center gap-2">
+          <button id="downloadCsvBtn" onclick="downloadCsv()"
+            class="hidden px-3 py-1.5 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 text-xs font-semibold">
+            📄 CSV をダウンロード
+          </button>
+          <span class="text-xs text-amber-700 bg-amber-50 px-3 py-1 rounded-full border border-amber-200">
+            ⚠️ 黄色ハイライトの行は要確認・重複項目です（直接編集可能）
+          </span>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto border border-slate-200 rounded-lg mb-6">
+        <table class="w-full text-sm text-left text-slate-600">
+          <thead class="text-xs text-slate-700 uppercase bg-slate-100 border-b">
+            <tr>
+              <th class="px-4 py-3">状態</th>
+              <th class="px-4 py-3">行事名</th>
+              <th class="px-4 py-3">開始日</th>
+              <th class="px-4 py-3">終了日</th>
+              <th class="px-4 py-3">備考・重複理由</th>
+              <th class="px-2 py-3 text-center">操作</th>
+            </tr>
+          </thead>
+          <tbody id="eventTableBody"></tbody>
+        </table>
+      </div>
+
+      <!-- 操作ボタン -->
+      <div class="flex justify-end gap-3">
+        <button onclick="addRow()"
+          class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 font-medium text-sm">
+          ＋ 行を追加
+        </button>
+        <button onclick="openConfirmModal()"
+          class="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg shadow transition-colors text-sm">
+          Googleカレンダーへ一括登録
+        </button>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- 確認ダイアログ -->
+  <div id="confirmModal" class="hidden fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-xl shadow-xl max-w-md w-full p-6">
+      <h3 class="text-lg font-bold text-slate-900 mb-2">カレンダー登録の確認</h3>
+      <p id="modalMessage" class="text-sm text-slate-600 mb-4 whitespace-pre-line"></p>
+      <label class="flex items-center gap-2 text-sm text-slate-700 mb-6 cursor-pointer">
+        <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded border-slate-300 text-indigo-600">
+        <span>既存の予定と重複する行は自動でスキップする（推奨）</span>
+      </label>
+      <div class="flex justify-end gap-3">
+        <button onclick="closeConfirmModal()"
+          class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 text-sm">
+          キャンセル
+        </button>
+        <button onclick="executeRegister()"
+          class="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg text-sm shadow">
+          登録を実行する
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+    let eventsData = [];
+    let latestCsvText = '';
+    let latestFileName = '';
+
+    /**
+     * 選択されたファイルを Base64 化して code.gs の importCalendarEvents（checkOnly: true）を呼び出す
+     */
+    async function analyzeFile() {
+      const passcode = document.getElementById('passcodeInput').value.trim();
+      const calendarId = document.getElementById('calendarIdInput').value.trim();
+      const fileInput = document.getElementById('fileInput');
+      const file = fileInput.files[0];
+
+      if (!passcode) {
+        showBanner('簡易パスコードを入力してください。', 'error');
+        return;
+      }
+      if (!calendarId) {
+        showBanner('登録先 Google カレンダー ID を入力してください。', 'error');
+        return;
+      }
+      if (!file) {
+        showBanner('アップロードするファイルを選択してください。', 'error');
+        return;
+      }
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        showBanner('ファイルサイズが上限（5MB）を超えています。', 'error');
+        return;
+      }
+
+      hideBanner();
+      setLoading(true, 'AI で解析・カレンダー重複チェック中...');
+      document.getElementById('resultSection').classList.add('hidden');
+
+      try {
+        const fileData = await readFileAsBase64(file);
+        latestFileName = file.name;
+
+        const payload = {
+          passcode: passcode,
+          calendarId: calendarId,
+          fileBase64: fileData.base64,
+          mimeType: fileData.mimeType,
+          fileName: file.name,
+          checkOnly: true
+        };
+
+        if (typeof google !== 'undefined' && google.script && google.script.run) {
+          google.script.run
+            .withSuccessHandler(function (res) {
+              setLoading(false);
+              handleAnalyzeResponse(res);
+            })
+            .withFailureHandler(function (err) {
+              setLoading(false);
+              showBanner('GAS 通信エラー: ' + (err && err.message ? err.message : String(err)), 'error');
+            })
+            .importCalendarEvents(payload);
+        } else {
+          // ローカルブラウザ単体確認用フォールバック
+          setTimeout(function () {
+            setLoading(false);
+            handleAnalyzeResponse({
+              success: true,
+              checkedOnly: true,
+              hasDuplicates: true,
+              message: '⚠️【ローカル確認】重複チェック結果: 重複している予定が 1 件見つかりました（[2026-04-07] 第1学期始業式）。重複を除いた新規予定は 2 件です。',
+              csvText: '開始日,終了日,行事名,終日フラグ,備考\n2026-04-07,2026-04-07,第1学期始業式,true,全学年\n2026-04-18,2026-04-18,PTA総会・授業参観,true,\n2026-05-22,2026-05-20,1学期中間テスト（要確認例）,true,',
+              extractedEvents: [
+                {
+                  title: '第1学期始業式',
+                  startDate: '2026-04-07',
+                  endDate: '2026-04-07',
+                  description: '全学年',
+                  isDuplicate: true,
+                  note: 'カレンダーに同じ予定「第1学期始業式」(2026-04-07) が既に存在します'
+                },
+                {
+                  title: 'PTA総会・授業参観',
+                  startDate: '2026-04-18',
+                  endDate: '2026-04-18',
+                  description: '',
+                  isDuplicate: false,
+                  note: ''
+                },
+                {
+                  title: '1学期中間テスト（要確認例）',
+                  startDate: '2026-05-22',
+                  endDate: '2026-05-20',
+                  description: '',
+                  isDuplicate: false,
+                  note: ''
+                }
+              ]
+            });
+          }, 500);
+        }
+      } catch (err) {
+        setLoading(false);
+        showBanner('ファイルの読み込みに失敗しました: ' + err.message, 'error');
+      }
+    }
+
+    /**
+     * 解析・重複チェック応答を処理してテーブルとバナーを描画する
+     *
+     * @param {Object} res - code.gs からの応答オブジェクト
+     */
+    function handleAnalyzeResponse(res) {
+      if (!res) {
+        showBanner('サーバーから空の応答が返却されました。', 'error');
+        return;
+      }
+
+      if (!res.success && (!res.extractedEvents || res.extractedEvents.length === 0)) {
+        showBanner(res.message || '解析中にエラーが発生しました。', 'error');
+        return;
+      }
+
+      const bannerType = !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success';
+      showBanner(res.message || '解析が完了しました。', bannerType);
+
+      latestCsvText = res.csvText || '';
+      const csvBtn = document.getElementById('downloadCsvBtn');
+      if (latestCsvText) {
+        csvBtn.classList.remove('hidden');
+      } else {
+        csvBtn.classList.add('hidden');
+      }
+
+      eventsData = (res.extractedEvents || []).map(function (ev) {
+        return {
+          title: ev.title || '',
+          startDate: ev.startDate || '',
+          endDate: ev.endDate || ev.startDate || '',
+          description: ev.description || '',
+          isDuplicate: Boolean(ev.isDuplicate),
+          duplicateReason: ev.isDuplicate ? ev.note || '既存予定と重複' : ''
+        };
+      });
+
+      document.getElementById('resultSection').classList.remove('hidden');
+      renderTable();
+    }
+
+    /**
+     * テーブル描画（重複・日付不備行は黄色ハイライト）
+     */
+    function renderTable() {
+      const tbody = document.getElementById('eventTableBody');
+      tbody.innerHTML = '';
+
+      eventsData.forEach(function (item, index) {
+        const dateError = checkDateError(item);
+        const isWarning = dateError || item.isDuplicate;
+        const rowClass = isWarning ? 'bg-amber-50/80 border-l-4 border-amber-400' : 'hover:bg-slate-50';
+
+        let statusBadge = '<span class="text-emerald-600">正常</span>';
+        if (dateError) {
+          statusBadge = '<span class="text-rose-600 font-bold">⚠️ 日付要確認</span>';
+        } else if (item.isDuplicate) {
+          statusBadge = '<span class="text-amber-600 font-bold">⚠️ 重複あり</span>';
+        }
+
+        const reasonHint = dateError
+          ? '開始日・終了日または行事名を確認してください'
+          : item.isDuplicate
+            ? item.duplicateReason
+            : '';
+
+        const tr = document.createElement('tr');
+        tr.className = `border-b ${rowClass}`;
+        tr.innerHTML = `
+          <td class="px-4 py-2 font-medium whitespace-nowrap">${statusBadge}</td>
+          <td class="px-2 py-2">
+            <input type="text" value="${escapeHtml(item.title)}" onchange="updateData(${index}, 'title', this.value)" class="w-full bg-white border border-slate-300 rounded px-2 py-1">
+          </td>
+          <td class="px-2 py-2">
+            <input type="date" value="${escapeHtml(item.startDate)}" onchange="updateData(${index}, 'startDate', this.value)" class="bg-white border border-slate-300 rounded px-2 py-1">
+          </td>
+          <td class="px-2 py-2">
+            <input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="bg-white border border-slate-300 rounded px-2 py-1">
+          </td>
+          <td class="px-2 py-2">
+            <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考メモ" class="w-full bg-white border border-slate-300 rounded px-2 py-1 text-xs">
+            ${reasonHint ? `<div class="text-xs text-amber-700 mt-1">${escapeHtml(reasonHint)}</div>` : ''}
+          </td>
+          <td class="px-2 py-2 text-center">
+            <button onclick="removeRow(${index})" class="text-rose-500 hover:text-rose-700 text-xs font-semibold">削除</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function checkDateError(item) {
+      if (!item.title || !item.startDate || !item.endDate) return true;
+      if (new Date(item.startDate) > new Date(item.endDate)) return true;
+      return false;
+    }
+
+    function updateData(index, key, value) {
+      eventsData[index][key] = value;
+      // タイトルや日付を変更した場合は一旦重複フラグをクリアして登録時に再判定させる
+      if (key === 'title' || key === 'startDate' || key === 'endDate') {
+        eventsData[index].isDuplicate = false;
+        eventsData[index].duplicateReason = '';
+      }
+      renderTable();
+    }
+
+    function addRow() {
+      const today = new Date().toISOString().split('T')[0];
+      eventsData.push({
+        title: '',
+        startDate: today,
+        endDate: today,
+        description: '',
+        isDuplicate: false,
+        duplicateReason: ''
+      });
+      renderTable();
+    }
+
+    function removeRow(index) {
+      eventsData.splice(index, 1);
+      renderTable();
+    }
+
+    function openConfirmModal() {
+      if (eventsData.length === 0) {
+        showBanner('登録する予定データがありません。', 'error');
+        return;
+      }
+      const dateErrors = eventsData.filter(checkDateError).length;
+      const duplicates = eventsData.filter(function (item) {
+        return item.isDuplicate;
+      }).length;
+
+      let msg = `合計 ${eventsData.length} 件の行事を Google カレンダーへ登録します。`;
+      if (duplicates > 0) {
+        msg += `\n⚠️ 既存予定と重複している行が ${duplicates} 件あります。`;
+      }
+      if (dateErrors > 0) {
+        msg += `\n⚠️ 日付またはタイトルが未入力・逆転している行が ${dateErrors} 件あります。`;
+      }
+      document.getElementById('modalMessage').textContent = msg;
+      document.getElementById('confirmModal').classList.remove('hidden');
+    }
+
+    function closeConfirmModal() {
+      document.getElementById('confirmModal').classList.add('hidden');
+    }
+
+    /**
+     * テーブルで確認・編集済みの eventsData を code.gs へ渡して Google カレンダーへ本登録する
+     */
+    function executeRegister() {
+      closeConfirmModal();
+
+      const passcode = document.getElementById('passcodeInput').value.trim();
+      const calendarId = document.getElementById('calendarIdInput').value.trim();
+      const skipDuplicates = document.getElementById('skipDuplicatesCheckbox').checked;
+
+      if (!passcode || !calendarId) {
+        showBanner('パスコードとカレンダー ID を入力してください。', 'error');
+        return;
+      }
+
+      const payloadEvents = eventsData.map(function (item) {
+        return {
+          title: item.title,
+          startDate: item.startDate,
+          endDate: item.endDate,
+          isAllDay: true,
+          description: item.description
+        };
+      });
+
+      const payload = {
+        passcode: passcode,
+        calendarId: calendarId,
+        events: payloadEvents,
+        csvText: latestCsvText,
+        fileName: latestFileName,
+        checkOnly: false,
+        skipDuplicates: skipDuplicates
+      };
+
+      setLoading(true, 'Google カレンダーへ一括登録中...');
+
+      if (typeof google !== 'undefined' && google.script && google.script.run) {
+        google.script.run
+          .withSuccessHandler(function (res) {
+            setLoading(false);
+            handleRegisterResponse(res);
+          })
+          .withFailureHandler(function (err) {
+            setLoading(false);
+            showBanner('GAS 通信エラー: ' + (err && err.message ? err.message : String(err)), 'error');
+          })
+          .importCalendarEvents(payload);
+      } else {
+        // ローカルブラウザ単体確認用フォールバック
+        setTimeout(function () {
+          setLoading(false);
+          const dupCount = eventsData.filter(function (e) {
+            return e.isDuplicate;
+          }).length;
+          const regCount = skipDuplicates ? eventsData.length - dupCount : eventsData.length;
+          showBanner(
+            `【ローカル確認】Google カレンダーへ登録完了！（新規登録: ${regCount} 件${skipDuplicates && dupCount > 0 ? ' / 重複スキップ: ' + dupCount + ' 件' : ''}）`,
+            'success'
+          );
+        }, 500);
+      }
+    }
+
+    /**
+     * 一括登録完了時の結果メッセージを表示する
+     *
+     * @param {Object} res - code.gs からの応答
+     */
+    function handleRegisterResponse(res) {
+      if (!res) {
+        showBanner('サーバーから空の応答が返却されました。', 'error');
+        return;
+      }
+      const bannerType = !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success';
+      showBanner(res.message || '登録処理が完了しました。', bannerType);
+    }
+
+    /**
+     * ファイルをブラウザ標準の FileReader でそのまま Base64 文字列へ変換する
+     *
+     * @param {File} file
+     * @returns {Promise<{ base64: string, mimeType: string }>}
+     */
+    function readFileAsBase64(file) {
+      return new Promise(function (resolve, reject) {
+        const reader = new FileReader();
+        reader.onload = function (e) {
+          const dataUrl = String(e.target.result || '');
+          const commaIndex = dataUrl.indexOf(',');
+          const pureBase64 = commaIndex !== -1 ? dataUrl.slice(commaIndex + 1) : dataUrl;
+          resolve({
+            base64: pureBase64,
+            mimeType: inferMimeType(file)
+          });
+        };
+        reader.onerror = function () {
+          reject(new Error('ファイルの読み込みに失敗しました。'));
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    /**
+     * 拡張子やブラウザ情報から正確な MIME タイプを決定する
+     *
+     * @param {File} file
+     * @returns {string}
+     */
+    function inferMimeType(file) {
+      const name = (file.name || '').toLowerCase();
+      if (name.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      if (name.endsWith('.xls')) return 'application/vnd.ms-excel';
+      if (name.endsWith('.ods')) return 'application/vnd.oasis.opendocument.spreadsheet';
+      if (name.endsWith('.csv')) return 'text/csv';
+      if (name.endsWith('.tsv') || name.endsWith('.txt')) return 'text/plain';
+      if (name.endsWith('.pdf')) return 'application/pdf';
+      if (name.endsWith('.png')) return 'image/png';
+      if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg';
+      if (name.endsWith('.webp')) return 'image/webp';
+      return file.type || 'application/octet-stream';
+    }
+
+    /**
+     * 生成された CSV を BOM 付き UTF-8 ファイルとしてダウンロードする
+     */
+    function downloadCsv() {
+      if (!latestCsvText) return;
+      const blob = new Blob(['\uFEFF' + latestCsvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'calendar-events.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function setLoading(isLoading, text) {
+      const loadingEl = document.getElementById('loading');
+      const analyzeBtn = document.getElementById('analyzeBtn');
+      analyzeBtn.disabled = isLoading;
+      if (isLoading) {
+        document.getElementById('loadingText').textContent = text || '処理中...';
+        loadingEl.classList.remove('hidden');
+      } else {
+        loadingEl.classList.add('hidden');
+      }
+    }
+
+    function showBanner(message, type) {
+      const el = document.getElementById('statusBanner');
+      el.textContent = message;
+      el.className = 'mb-6 p-4 rounded-lg border text-sm font-medium';
+      if (type === 'error') {
+        el.classList.add('bg-rose-50', 'border-rose-200', 'text-rose-700');
+      } else if (type === 'warn') {
+        el.classList.add('bg-amber-50', 'border-amber-200', 'text-amber-800');
+      } else {
+        el.classList.add('bg-emerald-50', 'border-emerald-200', 'text-emerald-700');
+      }
+    }
+
+    function hideBanner() {
+      const el = document.getElementById('statusBanner');
+      el.className = 'hidden mb-6 p-4 rounded-lg border text-sm font-medium';
+      el.textContent = '';
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+
+</html>

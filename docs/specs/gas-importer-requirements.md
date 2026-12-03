@@ -39,9 +39,9 @@ GAS 班（メンバー A・B）の要件確定に基づく詳細仕様および�
 1. **対象ファイル・入力形式の前提**:
    - Excel（`.xlsx` / `.xls` / `.ods`）、`.csv`、`.pdf` 等を対象とし、最大ファイルサイズ上限は **5MB** とします。
    - ブラウザ側では文字化けの原因となるクライアントパースを行わず、ファイルを **Base64 文字列（＋MIME タイプ）のまま** サーバーへ送信し、Gemini API（`gemini-3.8-flash`）のドキュメント直接読込機能（`inlineData`）で解析・CSV 整形・予定抽出を行います。
-2. **登録前プレビュー・手動修正画面の有無**:
-   - MVP（Step 1〜2）では操作をシンプルに保つため、**「アップロード → 一括登録 → 結果サマリー表示（成功件数・失敗件数・エラー詳細）」** のフローを採用します。
-   - 登録後の個別修正は基本方針通り Google カレンダー側で行います。
+2. **登録前チェック（重複検知）・プレビュー方針**:
+   - 一括登録の実行前に、対象 Google カレンダーの既存予定およびアップロードデータ内の重複（日付＋正規化タイトル一致）をチェックし、**重複件数と対象予定を含む確認メッセージを画面へ返却**します。
+   - 重複があった場合は、重複分をスキップして新規予定のみを登録するか、重複も含めて登録するかを選択できます。
 3. **カレンダー選択肢の管理方法**:
    - 画面の入力欄（または今後追加するプルダウン）から登録先の Google カレンダー ID を指定します。
 4. **フロント（`index.html`）とサーバー（`code.gs`）のインターフェース契約**:
@@ -53,18 +53,30 @@ GAS 班（メンバー A・B）の要件確定に基づく詳細仕様および�
        calendarId: "string",         // 登録先 Google カレンダー ID
        fileBase64: "string",         // ファイル本体の Base64 文字列
        mimeType: "string",           // ファイルの MIME タイプ（例: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet）
-       fileName: "string"            // 元のファイル名（例: schedule.xlsx）
+       fileName: "string",           // 元のファイル名（例: schedule.xlsx）
+       checkOnly: true,              // true: 登録前重複チェックのみ / false: 登録実行
+       skipDuplicates: true,         // true: 重複予定をスキップして登録（既定）
+       events: []                    // checkOnly 後に再解析なしで登録する場合の事前抽出予定配列
      }
      ```
    - **戻り値**:
      ```javascript
      {
        success: true,                // 全体処理の成否 (boolean)
-       message: "string",            // 画面表示用メッセージ
+       checkedOnly: true,            // 重複チェックのみの結果かどうか
+       hasDuplicates: false,         // 重複予定が検出されたかどうか
+       message: "string",            // 画面表示用メッセージ（重複チェック結果含む）
        csvText: "開始日,終了日,行事名,終日フラグ,備考\n...", // Gemini が整形した UTF-8 CSV 文字列
+       extractedEvents: [],          // 抽出された予定一覧（本登録への再利用用）
+       duplicates: [                 // 検出された重複予定一覧
+         { title: "始業式", startDate: "2026-04-08", endDate: "2026-04-08", source: "calendar", reason: "..." }
+       ],
        summary: {
          total: 2,                   // 対象予定件数
+         newCount: 2,                // 重複を除いた新規登録対象件数
+         duplicateCount: 0,          // 重複件数
          successCount: 2,            // 登録成功件数
+         skippedCount: 0,            // 重複によりスキップされた件数
          failedCount: 0              // 登録失敗件数
        },
        registeredEvents: [           // 登録成功した予定一覧
