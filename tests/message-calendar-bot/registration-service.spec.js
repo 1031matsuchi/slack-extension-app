@@ -154,13 +154,29 @@ describe('message-calendar-bot registration service', () => {
   });
 
   it('should skip registration when an active record already exists', async () => {
-    fakePrisma.calendarEventRegistration.findFirst = mock.fn(async () => ({ id: 1, status: 'registered' }));
+    fakePrisma.calendarEventRegistration.findFirst = mock.fn(async () => ({
+      id: 1,
+      status: 'registered',
+      title: 'ダンスバトル',
+      registrantUserId: 'U08PWCP9K45',
+      googleEventId: 'event-123',
+      googleCalendarId: 'cal-1@group.calendar.google.com',
+    }));
     const deps = baseDeps();
 
     const result = await handleReactionAdded(baseEventArgs(), deps);
 
     assert.strictEqual(result.outcome, 'duplicate');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
+    // 無言で終えず、登録者と削除／削除依頼ボタンを載せた重複通知を返すこと
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    const params = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    const sectionText = params.blocks[0].text.text;
+    assert.match(sectionText, /すでに登録済みです/);
+    assert.match(sectionText, /ダンスバトル/);
+    assert.match(sectionText, /<@U08PWCP9K45>/);
+    const actionIds = params.blocks[1].elements.map((element) => element.action_id);
+    assert.deepStrictEqual(actionIds, ['delete_registered_event', 'request_delete_event']);
   });
 
   it('should skip registration when ✅ is already on the message', async () => {
@@ -173,6 +189,8 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'duplicate');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /すでに登録済みです/);
   });
 
   it('should post calendar selection buttons when multiple calendars exist and none is the default', async () => {
@@ -209,6 +227,22 @@ describe('message-calendar-bot registration service', () => {
       deps.insertEventFn.mock.calls[0].arguments[2].googleCalendarId,
       'cal-a@group.calendar.google.com',
     );
+  });
+
+  it('should post an error and return calendars-timeout when the calendar fetch hangs', async () => {
+    // カレンダー取得が永遠に返さなくても、制限時間で打ち切ってスレッドへ案内を出すこと
+    const deps = baseDeps({
+      getCalendarsFn: mock.fn(() => new Promise(() => {})),
+      calendarsTimeoutMs: 50,
+    });
+
+    const startedAt = Date.now();
+    const result = await handleReactionAdded(baseEventArgs(), deps);
+
+    assert.strictEqual(result.outcome, 'calendars-timeout');
+    assert(Date.now() - startedAt < 2000);
+    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    assert.match(posted.text, /登録先カレンダーの取得中にエラーが発生しました/);
   });
 
   it('should guide setup when no calendar is configured', async () => {

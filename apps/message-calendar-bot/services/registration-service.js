@@ -51,6 +51,30 @@ const startTimer = () => Date.now();
  */
 const elapsedMs = (startedAt) => Date.now() - startedAt;
 
+/** 登録先カレンダー取得の制限時間（ミリ秒）。ローカル DB への問い合わせのため 15 秒で十分 */
+const CALENDARS_FETCH_TIMEOUT_MS = 15000;
+
+/**
+ * Promise に制限時間を付ける。制限を超えたらエラーで打ち切る
+ * （DB や外部 API の応答が止まっても、無言で固まらずスレッドへ案内を出せるようにする）
+ * 元の処理は止められないため、後から完了しても結果は捨てられる
+ *
+ * @param {Promise} promise - 制限を付けたい処理
+ * @param {number} ms - 制限時間（ミリ秒）
+ * @param {string} message - 制限超過時のエラーメッセージ
+ * @returns {Promise} 元の処理の結果、または制限超過時のエラー
+ */
+const withTimeout = (promise, ms, message) => {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+};
+
 /**
  * 処理中の重複実行防止キーを組み立てる
  *
@@ -308,6 +332,62 @@ const buildCompletionBlocks = (event, calendar, deletePayload, htmlLink) => {
 };
 
 /**
+ * 重複通知の Block Kit（登録済みの予定と削除ボタンを出す）
+ * 似た予定の確認と同じく、登録者と「削除する／削除を依頼する」ボタンを載せる
+ *
+ * @param {object} registration - 有効な登録記録
+ * @param {object} base - ボタンに埋め込む情報
+ * @param {string} base.workspaceId - ワークスペースID
+ * @param {string} base.channelId - チャンネルID
+ * @param {string} base.messageTs - 元メッセージのタイムスタンプ
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildDuplicateNoticeBlocks = (registration, base) => {
+  const title = registration?.title ?? '予定';
+  const registrant = registration?.registrantUserId ? `<@${registration.registrantUserId}>` : '不明';
+  const link = registration?.googleEventId
+    ? `\n<https://calendar.google.com/calendar/u/0/r/eventedit/${registration.googleEventId}|Google カレンダーで開く>`
+    : '';
+  const deletePayload = {
+    registrationId: registration?.id ?? null,
+    workspaceId: base.workspaceId,
+    channelId: base.channelId,
+    messageTs: base.messageTs,
+    googleEventId: registration?.googleEventId,
+    googleCalendarId: registration?.googleCalendarId,
+    title,
+    registrantUserId: registration?.registrantUserId,
+  };
+  return [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `:information_source: このメッセージはすでに登録済みです。\n${title}${link}\n登録者: ${registrant}`,
+      },
+    },
+    {
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: '🗑️ この予定を削除する', emoji: true },
+          style: 'danger',
+          action_id: ACTION_DELETE_EVENT,
+          value: buildActionValue({ ...deletePayload, kind: 'delete-event' }),
+        },
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: '🙏 削除を依頼する', emoji: true },
+          action_id: ACTION_REQUEST_DELETE,
+          value: buildActionValue({ ...deletePayload, kind: 'request-delete' }),
+        },
+      ],
+    },
+  ];
+};
+
+/**
  * 抽出済みの予定を指定カレンダーへ登録し、完了処理（記録・✅・完了通知）を行う
  *
  * @param {object} params - 登録パラメータ
@@ -461,8 +541,30 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     }
 
     // 2. 重複登録を防止する（DB の有効な登録記録、または既に付与された ✅ のどちらかがあれば処理しない）
+    //    無言で終えると「固まっている」ように見えるため、登録済みであることをスレッドへ返す
+    //    登録記録がある場合は、似た予定の確認と同じく登録者と削除／削除依頼ボタンを出す
     const alreadyCompleted = reactions.some((item) => item?.name === COMPLETED_REACTION);
     if (existing || alreadyCompleted) {
+      if (existing) {
+        try {
+          await client.chat.postMessage({
+            channel: channelId,
+            thread_ts: messageTs,
+            text: 'このメッセージはすでに登録済みです。',
+            blocks: buildDuplicateNoticeBlocks(existing, { workspaceId, channelId, messageTs }),
+          });
+        } catch (error) {
+          logger?.warn?.(`重複通知の投稿に失敗しました: ${error.message}`);
+        }
+      } else {
+        await postThreadReply(
+          client,
+          channelId,
+          messageTs,
+          'このメッセージはすでに登録済みです。登録内容を変更したい場合は、登録完了メッセージの「🗑️ この予定を削除する」ボタンで削除してから、再度 📅 を付けてください。',
+          logger,
+        );
+      }
       return { outcome: 'duplicate' };
     }
 
@@ -507,8 +609,27 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     }
 
     // 4. 登録先カレンダー（共有カレンダー）を取得する
+    //    抽出と並行して取得を開始済み。DB の応答が止まっても無言で固まらないよう制限時間を付ける
     const calendarsStartedAt = startTimer();
-    const calendars = await calendarsPromise;
+    const calendarsTimeoutMs = deps.calendarsTimeoutMs ?? CALENDARS_FETCH_TIMEOUT_MS;
+    let calendars;
+    try {
+      calendars = await withTimeout(
+        calendarsPromise,
+        calendarsTimeoutMs,
+        '登録先カレンダーの取得がタイムアウトしました。',
+      );
+    } catch (error) {
+      logger?.error?.(error);
+      await postThreadReply(
+        client,
+        channelId,
+        messageTs,
+        `登録先カレンダーの取得中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        logger,
+      );
+      return { outcome: 'calendars-timeout', error };
+    }
     logger?.debug?.(`reaction_added: 登録先カレンダー取得 ${elapsedMs(calendarsStartedAt)}ms`);
     if (calendars.length === 0) {
       await postThreadReply(

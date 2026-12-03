@@ -3,6 +3,7 @@ import { describe, it, mock } from 'node:test';
 import {
   buildGoogleEventResource,
   createCalendarClient,
+  DEFAULT_GOOGLE_API_TIMEOUT_MS,
   deleteEvent,
   deleteWorkspaceCalendar,
   extractKeywordsFromTitle,
@@ -12,6 +13,7 @@ import {
   getUpcomingEvents,
   getWorkspaceCalendarRows,
   insertEvent,
+  resolveGoogleApiTimeoutMs,
   upsertWorkspaceCalendar,
 } from '../../lib/google-calendar.js';
 
@@ -121,6 +123,14 @@ describe('google-calendar', () => {
     assert.strictEqual(insertMock.mock.calls[0].arguments[0].calendarId, 'team-cal@group.calendar.google.com');
   });
 
+  it('should resolve Google API timeout from env or default', () => {
+    assert.strictEqual(DEFAULT_GOOGLE_API_TIMEOUT_MS, 20000);
+    assert.strictEqual(resolveGoogleApiTimeoutMs({}), 20000);
+    assert.strictEqual(resolveGoogleApiTimeoutMs({ GOOGLE_API_TIMEOUT_MS: '5000' }), 5000);
+    assert.strictEqual(resolveGoogleApiTimeoutMs({ GOOGLE_API_TIMEOUT_MS: 'not-a-number' }), 20000);
+    assert.strictEqual(resolveGoogleApiTimeoutMs({ GOOGLE_API_TIMEOUT_MS: '0' }), 20000);
+  });
+
   it('should throw friendly error when calendar is not shared (403/404)', async () => {
     const fakeCalendar = {
       events: {
@@ -145,6 +155,34 @@ describe('google-calendar', () => {
           { calendarClient: fakeCalendar, prismaClient: fakePrisma },
         ),
       /サービスアカウントに編集権限で共有されているか/,
+    );
+  });
+
+  it('should translate a Google API timeout into a Japanese error message', async () => {
+    const fakeCalendar = {
+      events: {
+        insert: mock.fn(async () => {
+          throw new Error('The operation was aborted due to timeout');
+        }),
+      },
+    };
+    const fakePrisma = {
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'team-cal@group.calendar.google.com',
+        })),
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        insertEvent(
+          'T100',
+          { title: 'テスト', allDay: true, date: '2026-11-20' },
+          { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+        ),
+      /Google カレンダーへの通信がタイムアウトしました/,
     );
   });
 

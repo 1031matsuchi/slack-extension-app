@@ -60,6 +60,7 @@
 | `GEMINI_MODEL` | Bot 用 Gemini モデル上書き | 任意 | タスク3で実装予定（既定: `gemini-3.5-flash-lite`） |
 | `GEMINI_TIMEOUT_MS` | Gemini 抽出全体の制限時間（ミリ秒） | 任意 | 既定 30000。過負荷時の無制限リトライで1分以上固まるのを防ぐ（2026-12-01） |
 | `GEMINI_MAX_ATTEMPTS` | 過負荷時（429/5xx）の試行回数（初回を含む） | 任意 | 既定 2（1回だけリトライ）。SDK 既定は5回・最大60秒間隔（2026-12-01） |
+| `GOOGLE_API_TIMEOUT_MS` | Google Calendar API 1回あたりの制限時間（ミリ秒） | 任意 | 既定 20000。応答が止まっても無言で固まらないようにする（2026-12-02） |
 | `GOOGLE_SERVICE_ACCOUNT_EMAIL` | Google サービスアカウントメール | カレンダー時 | チーム共通アカウント（`akitacore.stamina@gmail.com`）で発行 |
 | `GOOGLE_PRIVATE_KEY` | Google サービスアカウント秘密鍵 | カレンダー時 | `\n` を含めダブルクォーテーションで1行記述 |
 | `CRON_SECRET` | `POST /cron/remind` 認証用シークレット | Cron利用時 | 任意のランダム文字列（`timingSafeEqual` で検証） |
