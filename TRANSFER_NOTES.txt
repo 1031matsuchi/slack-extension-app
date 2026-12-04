@@ -1,5 +1,0 @@
-﻿Project snapshot for AI handoff.
-Documentation and source files were copied without editing.
-Environment files are excluded; .env.sample is retained.
-node_modules and .git history are omitted to keep the archive small.
-The original workspace archive slack-extension-app.zip was not included.

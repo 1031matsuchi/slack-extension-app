@@ -7,6 +7,7 @@ import {
   ACTION_DELETE_EVENT,
   ACTION_REQUEST_DELETE,
   ACTION_SELECT_CALENDAR,
+  buildActionValue,
   handleDeleteEvent,
   handleDeleteRequestSubmit,
   handleReactionAdded,
@@ -757,6 +758,9 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(result.outcome, 'replaced');
     assert.strictEqual(deleteEventFn.mock.callCount(), 1);
     assert.strictEqual(deleteEventFn.mock.calls[0].arguments[1], 'old_1');
+    assert.deepEqual(fakePrisma.calendarEventRegistration.findMany.mock.calls[0].arguments[0], {
+      where: { workspaceId: 'W_TEAM_1', googleEventId: { in: ['old_1'] } },
+    });
     assert.strictEqual(fakePrisma.calendarEventRegistration.update.mock.calls[0].arguments[0].data.status, 'deleted');
     assert.strictEqual(fakeClient.reactions.remove.mock.calls[0].arguments[0].name, 'white_check_mark');
     assert.strictEqual(registerFn.mock.callCount(), 1);
@@ -873,6 +877,133 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'forbidden');
     assert.strictEqual(deleteEventFn.mock.callCount(), 0);
+    assert.strictEqual(registerFn.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+  });
+
+  it('should keep buildActionValue within Slack 2000-char limit even with very long fields', () => {
+    const serialized = buildActionValue({
+      kind: 'confirm-similar',
+      choice: 'replace',
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      reactorUserId: 'U_REACTOR',
+      calendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      similarEventIds: Array.from({ length: 30 }, (_, index) => `old_event_id_${index}_${'x'.repeat(20)}`),
+      event: {
+        ...TIMED_EVENT,
+        title: `長いタイトル_${'あ'.repeat(800)}`,
+        location: `長い場所_${'い'.repeat(800)}`,
+        description: `長い説明_${'う'.repeat(1200)}`,
+        keywords: ['キーワード1', 'キーワード2', 'キーワード3', 'キーワード4', 'キーワード5'],
+      },
+    });
+
+    assert.ok(serialized.length <= 2000, `expected <= 2000 chars, got ${serialized.length}`);
+    const parsed = parseActionValue(serialized);
+    assert.strictEqual(parsed.kind, 'confirm-similar');
+    assert.strictEqual(parsed.workspaceId, 'W_TEAM_1');
+  });
+
+  it('should forbid handleDeleteEvent when body.team.id does not match payload workspaceId', async () => {
+    const deleteEventFn = mock.fn(async () => ({ deleted: true }));
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'delete-event',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      registrantUserId: 'U_REACTOR',
+      title: '架空テスト会議',
+    });
+
+    const result = await handleDeleteEvent(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_OTHER_TEAM' }, user: { id: 'U_REACTOR' }, actions: [{ value }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      { deleteEventFn, prismaClient: fakePrisma },
+    );
+
+    assert.strictEqual(result.outcome, 'forbidden');
+    assert.strictEqual(deleteEventFn.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+  });
+
+  it('should forbid handleSimilarConfirmation when body.team.id does not match payload workspaceId', async () => {
+    const deleteEventFn = mock.fn(async () => ({ deleted: true }));
+    const registerFn = mock.fn(async () => ({ registrationId: 3, googleEventId: 'evt_3' }));
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'confirm-similar',
+      choice: 'replace',
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      reactorUserId: 'U_REACTOR',
+      calendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      similarEventIds: ['old_1'],
+      event: { ...TIMED_EVENT },
+    });
+
+    const result = await handleSimilarConfirmation(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_OTHER_TEAM' }, user: { id: 'U_REACTOR' }, actions: [{ value }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {
+        registerFn,
+        deleteEventFn,
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'forbidden');
+    assert.strictEqual(deleteEventFn.mock.callCount(), 0);
+    assert.strictEqual(registerFn.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+  });
+
+  it('should forbid handleSelectCalendar when body.team.id does not match payload workspaceId', async () => {
+    const registerFn = mock.fn(async () => ({ registrationId: 2, googleEventId: 'evt_2' }));
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'select-calendar',
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      reactorUserId: 'U_REACTOR',
+      calendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      event: { ...TIMED_EVENT },
+    });
+
+    const result = await handleSelectCalendar(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_OTHER_TEAM' }, user: { id: 'U_REACTOR' }, actions: [{ value }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {
+        registerFn,
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'forbidden');
     assert.strictEqual(registerFn.mock.callCount(), 0);
     assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
   });

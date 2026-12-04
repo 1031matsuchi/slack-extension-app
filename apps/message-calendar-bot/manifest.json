@@ -20,15 +20,7 @@
   },
   "oauth_config": {
     "scopes": {
-      "bot": [
-        "channels:history",
-        "groups:history",
-        "conversations.history",
-        "reactions:read",
-        "reactions:write",
-        "chat:write",
-        "users:read"
-      ]
+      "bot": ["channels:history", "groups:history", "reactions:read", "reactions:write", "chat:write", "users:read"]
     }
   },
   "settings": {

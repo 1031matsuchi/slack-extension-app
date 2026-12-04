@@ -153,19 +153,104 @@ const findActiveRegistration = async (prismaClient, workspaceId, channelId, mess
   });
 };
 
+// Slack Block Kit の button.value は最大 2,000 文字の上限がある
+const ACTION_VALUE_MAX_LENGTH = 2000;
+
 /**
- * カレンダー選択ボタンの value に載せる JSON を作る
- * Slack の button value は 2000 文字までのため、説明文は 500 文字までに切り詰める
+ * 指定フィールドの文字列を、JSON シリアライズ後の全体長が上限以内に収まるよう切り詰める
+ * JSON エスケープ（改行・引用符等）による文字数増加も正確に扱うため二分探索で最大長を求める
+ *
+ * @param {object} target - 切り詰め対象のオブジェクト
+ * @param {string} key - 切り詰め対象のキー名
+ * @param {Function} serialize - 現在のペイロードを JSON 文字列化する関数
+ * @param {number} maxLength - 許容する最大文字数
+ */
+const shrinkStringFieldToFit = (target, key, serialize, maxLength) => {
+  const original = target?.[key];
+  if (typeof original !== 'string' || original.length === 0 || serialize().length <= maxLength) {
+    return;
+  }
+  // 空文字にしても上限を超える場合は空にして次のフィールドの縮小へ進む
+  target[key] = '';
+  if (serialize().length > maxLength) {
+    return;
+  }
+  let low = 0;
+  let high = original.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    target[key] = `${original.slice(0, mid)}…`;
+    if (serialize().length <= maxLength) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  target[key] = low > 0 ? `${original.slice(0, low)}…` : '';
+};
+
+/**
+ * カレンダー選択・確認ボタンの value に載せる JSON を作る
+ * Slack の button.value は 2,000 文字までのため、説明文の事前切り詰めに併せて最終文字列長も必ず上限以内に収める
  *
  * @param {object} payload - ボタンに埋め込む情報
- * @returns {string} JSON 文字列
+ * @returns {string} 2,000 文字以内の JSON 文字列
  */
-const buildActionValue = (payload) => {
+export const buildActionValue = (payload) => {
   const trimmed = { ...payload };
-  if (trimmed.event?.description && trimmed.event.description.length > 500) {
-    trimmed.event = { ...trimmed.event, description: `${trimmed.event.description.slice(0, 500)}…` };
+  if (trimmed.event) {
+    trimmed.event = { ...trimmed.event };
+    if (trimmed.event.description && trimmed.event.description.length > 500) {
+      trimmed.event.description = `${trimmed.event.description.slice(0, 500)}…`;
+    }
+    if (Array.isArray(trimmed.event.keywords)) {
+      trimmed.event.keywords = [...trimmed.event.keywords];
+    }
   }
-  return JSON.stringify(trimmed);
+  if (Array.isArray(trimmed.similarEventIds)) {
+    trimmed.similarEventIds = [...trimmed.similarEventIds];
+  }
+
+  const serialize = () => JSON.stringify(trimmed);
+  if (serialize().length <= ACTION_VALUE_MAX_LENGTH) {
+    return serialize();
+  }
+
+  // 2,000 文字を超える場合は、優先度の低い項目から順に切り詰めて invalid_blocks を防ぐ
+  if (trimmed.event) {
+    shrinkStringFieldToFit(trimmed.event, 'description', serialize, ACTION_VALUE_MAX_LENGTH);
+    shrinkStringFieldToFit(trimmed.event, 'location', serialize, ACTION_VALUE_MAX_LENGTH);
+    while (
+      Array.isArray(trimmed.event.keywords) &&
+      trimmed.event.keywords.length > 0 &&
+      serialize().length > ACTION_VALUE_MAX_LENGTH
+    ) {
+      trimmed.event.keywords.pop();
+    }
+    shrinkStringFieldToFit(trimmed.event, 'title', serialize, ACTION_VALUE_MAX_LENGTH);
+  }
+  while (
+    Array.isArray(trimmed.similarEventIds) &&
+    trimmed.similarEventIds.length > 0 &&
+    serialize().length > ACTION_VALUE_MAX_LENGTH
+  ) {
+    trimmed.similarEventIds.pop();
+  }
+
+  return serialize();
+};
+
+/**
+ * Slack アクションのリクエスト元ワークスペース ID（body.team.id）と操作対象の workspaceId が不一致かを判定する
+ * マルチワークスペース環境で別ワークスペースのデータに対する改ざん・誤操作を防ぐための検証
+ *
+ * @param {object} body - Slack アクションのペイロード
+ * @param {string | undefined} targetWorkspaceId - 操作対象のワークスペースID
+ * @returns {boolean} リクエスト元と操作対象のワークスペースが明確に異なる場合は true
+ */
+const isWorkspaceMismatch = (body, targetWorkspaceId) => {
+  const requestWorkspaceId = body?.team?.id ?? body?.user?.team_id;
+  return Boolean(requestWorkspaceId && targetWorkspaceId && requestWorkspaceId !== targetWorkspaceId);
 };
 
 /**
@@ -741,6 +826,14 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
     });
     return { outcome: 'invalid-value' };
   }
+  if (isWorkspaceMismatch(body, value.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
 
   try {
     const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
@@ -831,6 +924,14 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
     });
     return { outcome: 'invalid-value' };
   }
+  if (isWorkspaceMismatch(body, value.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
 
   if (value.choice === 'cancel') {
     await respond?.({ text: '登録を中止しました。', replace_original: true });
@@ -882,7 +983,9 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
       const model = db?.calendarEventRegistration;
       if (model && deletedIds.length > 0 && typeof model.findMany === 'function') {
         try {
-          const oldRecords = await model.findMany({ where: { googleEventId: { in: deletedIds } } });
+          const oldRecords = await model.findMany({
+            where: { workspaceId: value.workspaceId, googleEventId: { in: deletedIds } },
+          });
           for (const record of oldRecords) {
             try {
               if (record.status === 'registered') {
@@ -970,6 +1073,14 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
     await respond?.({ text: '削除対象を読み取れませんでした。', replace_original: false });
     return { outcome: 'invalid-value' };
   }
+  if (isWorkspaceMismatch(body, value.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
 
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
 
@@ -985,6 +1096,16 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
   const workspaceId = registration?.workspaceId ?? value.workspaceId;
   const channelId = registration?.channelId ?? value.channelId;
   const messageTs = registration?.messageTs ?? value.messageTs;
+
+  // DB 上の登録記録が別ワークスペースに属している場合も拒否する
+  if (isWorkspaceMismatch(body, workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
 
   // 削除権限: 登録者本人、またはワークスペース管理者（Primary Owner）のみ
   const isRegistrant = clickerUserId && clickerUserId === registrantUserId;
