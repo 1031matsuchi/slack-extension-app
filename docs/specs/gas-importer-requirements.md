@@ -43,20 +43,19 @@ GAS 班（メンバー A・B）の要件確定に基づく詳細仕様および�
    - 一括登録の実行前に、対象 Google カレンダーの既存予定およびアップロードデータ内の重複（日付＋正規化タイトル一致）をチェックし、**重複件数と対象予定を含む確認メッセージを画面へ返却**します。
    - 重複があった場合は、重複分をスキップして新規予定のみを登録するか、重複も含めて登録するかを選択できます。
 3. **カレンダー選択肢の管理方法**:
-   - パスコード認証後に `getAvailableCalendars(passcode)` で実行アカウントがアクセス可能なカレンダー一覧を取得し、画面のプルダウンから選択可能とします（カレンダー ID の直接入力にも対応）。
-4. **フロント（`index.html`）とサーバー（`code.gs`）のインターフェース契約**:
+   - 一括登録直前の確認モーダル内で `getAvailableCalendars()` により実行アカウントがアクセス可能なカレンダー一覧を取得し、プルダウンから登録先を選択します（カレンダー ID の直接入力にも対応）。
+4. **フロント（`aa.html`）とサーバー（`code.gs`）のインターフェース契約**:
    - **呼び出し関数名**: `importCalendarEvents(payload)`
    - **引数（`payload`）**:
      ```javascript
      {
-       passcode: "string",           // 簡易パスコード
-       calendarId: "string",         // 登録先 Google カレンダー ID
+       calendarId: "string",         // 登録先 Google カレンダー ID（checkOnly 時の初回解析では省略可）
        fileBase64: "string",         // ファイル本体の Base64 文字列
-       mimeType: "string",           // ファイルの MIME タイプ（例: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet）
+       mimeType: "string",           // ファイルの MIME タイプ
        fileName: "string",           // 元のファイル名（例: schedule.xlsx）
-       checkOnly: true,              // true: 登録前重複チェックのみ / false: 登録実行
+       checkOnly: true,              // true: 解析/重複チェックのみ / false: 登録実行
        skipDuplicates: true,         // true: 重複予定をスキップして登録（既定）
-       events: []                    // checkOnly 後に再解析なしで登録する場合の事前抽出予定配列
+       events: []                    // checkOnly 後に再解析なしでチェック・登録する場合の事前抽出予定配列
      }
      ```
    - **戻り値**:

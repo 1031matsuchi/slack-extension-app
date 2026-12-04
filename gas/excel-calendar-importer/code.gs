@@ -23,51 +23,13 @@ function doGet() {
 }
 
 /**
- * スクリプトプロパティの APP_PASSCODE と入力パスコードを照合する共通ヘルパー
+ * 実行アカウントがアクセス可能な Google カレンダー一覧を返却する
+ * 画面側（aa.html）の登録直前モーダル内プルダウン選択肢として使用する。
  *
- * @param {string} passcode - 画面で入力された簡易パスコード
- * @returns {{ ok: boolean, props: GoogleAppsScript.Properties.Properties, message?: string, reason?: string }}
- */
-function verifyPasscode(passcode) {
-  const props = PropertiesService.getScriptProperties();
-  const expectedPasscode = props.getProperty('APP_PASSCODE');
-  if (!expectedPasscode) {
-    return {
-      ok: false,
-      props: props,
-      message: 'スクリプトプロパティに APP_PASSCODE が設定されていません。',
-      reason: 'APP_PASSCODE is missing'
-    };
-  }
-  if (!passcode || String(passcode).trim() !== expectedPasscode) {
-    return {
-      ok: false,
-      props: props,
-      message: 'パスコードが正しくありません。',
-      reason: 'Invalid passcode'
-    };
-  }
-  return { ok: true, props: props };
-}
-
-/**
- * パスコード認証後、実行アカウントがアクセス可能な Google カレンダー一覧を返却する
- * 画面側（aa.html）のプルダウン選択肢として使用する。
- *
- * @param {string} passcode - 画面で入力された簡易パスコード
  * @returns {{ success: boolean, message: string, calendars: Array<{ id: string, name: string, isPrimary: boolean }> }}
  */
-function getAvailableCalendars(passcode) {
+function getAvailableCalendars() {
   try {
-    const auth = verifyPasscode(passcode);
-    if (!auth.ok) {
-      return {
-        success: false,
-        message: auth.message,
-        calendars: []
-      };
-    }
-
     const allCalendars = CalendarApp.getAllCalendars() || [];
     const calendars = allCalendars.map(function (cal) {
       const isPrimary = typeof cal.isMyPrimaryCalendar === 'function' ? cal.isMyPrimaryCalendar() : false;
@@ -88,7 +50,7 @@ function getAvailableCalendars(passcode) {
 
     return {
       success: true,
-      message: `カレンダーを ${calendars.length} 件取得しました。登録先を選択してください。`,
+      message: `カレンダーを ${calendars.length} 件取得しました。`,
       calendars: calendars
     };
   } catch (error) {
@@ -129,14 +91,10 @@ function importCalendarEvents(payload) {
     const checkOnly = Boolean(payload.checkOnly);
     const skipDuplicates = payload.skipDuplicates !== false;
 
-    // 2. 簡易パスコード検証（スクリプトプロパティ APP_PASSCODE の設定必須）
-    const auth = verifyPasscode(payload.passcode);
-    if (!auth.ok) {
-      return buildErrorResponse(auth.message, [auth.reason]);
-    }
-
+    // 2. スクリプトプロパティから GEMINI_API_KEY を取得（※簡易パスコードは今後最初のモーダルで実装予定）
+    const props = PropertiesService.getScriptProperties();
     const providedEvents = Array.isArray(payload.events) && payload.events.length > 0 ? payload.events : null;
-    const geminiApiKey = auth.props.getProperty('GEMINI_API_KEY');
+    const geminiApiKey = props.getProperty('GEMINI_API_KEY');
     if (!providedEvents && !geminiApiKey) {
       return buildErrorResponse(
         'スクリプトプロパティに GEMINI_API_KEY が設定されていません。',
@@ -144,10 +102,10 @@ function importCalendarEvents(payload) {
       );
     }
 
-    // 3. 登録先カレンダー ID・入力データのチェック
+    // 3. 入力データのチェック（checkOnly: true の場合は calendarId 未指定でも解析・ファイル内重複チェックを実行可）
     const calendarId = typeof payload.calendarId === 'string' ? payload.calendarId.trim() : '';
-    if (!calendarId) {
-      return buildErrorResponse('登録先 Google カレンダー ID を指定してください。', ['calendarId is required']);
+    if (!checkOnly && !calendarId) {
+      return buildErrorResponse('登録先 Google カレンダーを選択してください。', ['calendarId is required']);
     }
 
     const cleanBase64 = extractPureBase64(payload.fileBase64);
@@ -161,19 +119,21 @@ function importCalendarEvents(payload) {
     const fileName = typeof payload.fileName === 'string' ? payload.fileName.trim() : '';
     const resolvedMimeType = resolveMimeType(payload.mimeType, fileName);
 
-    // 4. Google カレンダーの取得とアクセス権限の確認
-    let calendar;
-    try {
-      calendar = CalendarApp.getCalendarById(calendarId);
-    } catch (calErr) {
-      return buildErrorResponse('カレンダー取得中にエラーが発生しました: ' + calErr.message, [calErr.message]);
-    }
+    // 4. Google カレンダーの取得とアクセス権限の確認（calendarId 指定時のみ）
+    let calendar = null;
+    if (calendarId) {
+      try {
+        calendar = CalendarApp.getCalendarById(calendarId);
+      } catch (calErr) {
+        return buildErrorResponse('カレンダー取得中にエラーが発生しました: ' + calErr.message, [calErr.message]);
+      }
 
-    if (!calendar) {
-      return buildErrorResponse(
-        '指定されたカレンダーが見つかりません。カレンダー ID と共有権限を確認してください。',
-        ['Calendar not found: ' + calendarId]
-      );
+      if (!calendar) {
+        return buildErrorResponse(
+          '指定されたカレンダーが見つかりません。カレンダー ID と共有権限を確認してください。',
+          ['Calendar not found: ' + calendarId]
+        );
+      }
     }
 
     // 5. Gemini API（または画面で確認・編集済みの予定配列）から予定と CSV を取得
@@ -225,7 +185,13 @@ function importCalendarEvents(payload) {
 
     // 重複チェックのみモードの場合はカレンダーへ登録せずに結果を返す
     if (checkOnly) {
-      const checkMessage = buildDuplicateCheckMessage(duplicates, checkResult.uniqueEvents.length, true);
+      const checkMessage = buildDuplicateCheckMessage(
+        duplicates,
+        checkResult.uniqueEvents.length,
+        true,
+        true,
+        Boolean(calendar)
+      );
       return {
         success: invalidErrors.length === 0,
         checkedOnly: true,
@@ -374,9 +340,9 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
     });
   }
 
-  // 既存カレンダー上の予定を (日付||正規化タイトル) のマップへ格納
+  // 既存カレンダー上の予定を (日付||正規化タイトル) のマップへ格納（calendar 指定時のみ）
   const existingKeys = {};
-  if (minStart && maxEnd && typeof calendar.getEvents === 'function') {
+  if (calendar && minStart && maxEnd && typeof calendar.getEvents === 'function') {
     const maxEndExclusive = new Date(maxEnd.getFullYear(), maxEnd.getMonth(), maxEnd.getDate() + 1);
     const existingEvents = calendar.getEvents(minStart, maxEndExclusive) || [];
 
@@ -471,11 +437,12 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
  * @param {boolean} [skipped=true] - 重複をスキップしたか
  * @returns {string} 画面表示用メッセージ
  */
-function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skipped) {
+function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skipped, hasCalendar) {
   if (duplicates.length === 0) {
-    return checkedOnly
-      ? `✅ 重複チェック完了: 重複する予定はありませんでした（全 ${targetCount} 件を登録できます）。`
-      : '';
+    if (!checkedOnly) return '';
+    return hasCalendar === false
+      ? `✅ 解析完了: ${targetCount} 件の予定を抽出しました（ファイル内重複なし）。内容を確認後「Googleカレンダーへ一括登録」で登録先を選んでください。`
+      : `✅ 重複チェック完了: 選択したカレンダーに重複する予定はありませんでした（全 ${targetCount} 件を登録できます）。`;
   }
 
   const previewItems = duplicates.slice(0, 3).map(function (d) {
