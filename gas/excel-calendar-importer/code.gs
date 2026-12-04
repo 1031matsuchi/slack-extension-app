@@ -23,6 +23,84 @@ function doGet() {
 }
 
 /**
+ * スクリプトプロパティの APP_PASSCODE と入力パスコードを照合する共通ヘルパー
+ *
+ * @param {string} passcode - 画面で入力された簡易パスコード
+ * @returns {{ ok: boolean, props: GoogleAppsScript.Properties.Properties, message?: string, reason?: string }}
+ */
+function verifyPasscode(passcode) {
+  const props = PropertiesService.getScriptProperties();
+  const expectedPasscode = props.getProperty('APP_PASSCODE');
+  if (!expectedPasscode) {
+    return {
+      ok: false,
+      props: props,
+      message: 'スクリプトプロパティに APP_PASSCODE が設定されていません。',
+      reason: 'APP_PASSCODE is missing'
+    };
+  }
+  if (!passcode || String(passcode).trim() !== expectedPasscode) {
+    return {
+      ok: false,
+      props: props,
+      message: 'パスコードが正しくありません。',
+      reason: 'Invalid passcode'
+    };
+  }
+  return { ok: true, props: props };
+}
+
+/**
+ * パスコード認証後、実行アカウントがアクセス可能な Google カレンダー一覧を返却する
+ * 画面側（aa.html）のプルダウン選択肢として使用する。
+ *
+ * @param {string} passcode - 画面で入力された簡易パスコード
+ * @returns {{ success: boolean, message: string, calendars: Array<{ id: string, name: string, isPrimary: boolean }> }}
+ */
+function getAvailableCalendars(passcode) {
+  try {
+    const auth = verifyPasscode(passcode);
+    if (!auth.ok) {
+      return {
+        success: false,
+        message: auth.message,
+        calendars: []
+      };
+    }
+
+    const allCalendars = CalendarApp.getAllCalendars() || [];
+    const calendars = allCalendars.map(function (cal) {
+      const isPrimary = typeof cal.isMyPrimaryCalendar === 'function' ? cal.isMyPrimaryCalendar() : false;
+      return {
+        id: cal.getId(),
+        name: cal.getName() || cal.getId(),
+        isPrimary: isPrimary
+      };
+    });
+
+    // 共有カレンダー（isPrimary: false）を先に、マイカレンダーを後ろに並べる
+    calendars.sort(function (a, b) {
+      if (a.isPrimary !== b.isPrimary) {
+        return a.isPrimary ? 1 : -1;
+      }
+      return a.name.localeCompare(b.name, 'ja');
+    });
+
+    return {
+      success: true,
+      message: `カレンダーを ${calendars.length} 件取得しました。登録先を選択してください。`,
+      calendars: calendars
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: 'カレンダー一覧の取得に失敗しました: ' + error.message,
+      calendars: []
+    };
+  }
+}
+
+/**
  * 年間行事予定の取り込み・重複チェック処理エントリポイント
  * 画面側（aa.html）の google.script.run から呼び出されます。
  *
@@ -52,21 +130,13 @@ function importCalendarEvents(payload) {
     const skipDuplicates = payload.skipDuplicates !== false;
 
     // 2. 簡易パスコード検証（スクリプトプロパティ APP_PASSCODE の設定必須）
-    const props = PropertiesService.getScriptProperties();
-    const expectedPasscode = props.getProperty('APP_PASSCODE');
-    if (!expectedPasscode) {
-      return buildErrorResponse(
-        'スクリプトプロパティに APP_PASSCODE が設定されていません。',
-        ['APP_PASSCODE is missing']
-      );
-    }
-
-    if (!payload.passcode || String(payload.passcode).trim() !== expectedPasscode) {
-      return buildErrorResponse('パスコードが正しくありません。', ['Invalid passcode']);
+    const auth = verifyPasscode(payload.passcode);
+    if (!auth.ok) {
+      return buildErrorResponse(auth.message, [auth.reason]);
     }
 
     const providedEvents = Array.isArray(payload.events) && payload.events.length > 0 ? payload.events : null;
-    const geminiApiKey = props.getProperty('GEMINI_API_KEY');
+    const geminiApiKey = auth.props.getProperty('GEMINI_API_KEY');
     if (!providedEvents && !geminiApiKey) {
       return buildErrorResponse(
         'スクリプトプロパティに GEMINI_API_KEY が設定されていません。',
