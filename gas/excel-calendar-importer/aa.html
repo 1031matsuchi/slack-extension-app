@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>行事予定カレンダー自動登録</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+
+<body class="bg-slate-50 text-slate-800 p-4 md:p-8 min-h-screen">
+  <div class="max-w-5xl mx-auto bg-white rounded-xl shadow-md p-6 border border-slate-200">
+
+    <!-- ヘッダー -->
+    <header class="mb-6 border-b pb-4">
+      <h1 class="text-2xl font-bold text-slate-900">📅 行事予定カレンダー自動登録</h1>
+      <p class="text-sm text-slate-500 mt-1">行事予定ファイル（Excel / CSV / PDF / 画像）を解析し、確認・編集後に登録先カレンダーを選んで一括登録します。</p>
+    </header>
+
+    <!-- ファイルアップロード -->
+    <section class="mb-6">
+      <div class="flex flex-col sm:flex-row items-center gap-3">
+        <input type="file" id="fileInput" accept=".xlsx,.xls,.ods,.csv,.tsv,.txt,.pdf,image/*"
+          class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 border border-slate-300 rounded-lg p-1 cursor-pointer">
+        <button id="analyzeBtn" onclick="analyzeFile()"
+          class="w-full sm:w-auto px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg shrink-0">
+          解析を実行
+        </button>
+      </div>
+    </section>
+
+    <!-- メッセージ・重複一覧表示 -->
+    <div id="statusBanner" class="hidden mb-6 p-4 rounded-lg border text-sm">
+      <div id="statusMessage" class="font-semibold"></div>
+      <ul id="statusDetailList" class="hidden mt-2 list-disc list-inside space-y-1 text-xs"></ul>
+    </div>
+
+    <!-- ローディング -->
+    <div id="loading" class="hidden my-8 text-center py-8 bg-slate-50 rounded-lg border border-dashed border-slate-300">
+      <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-indigo-600 border-t-transparent mb-2"></div>
+      <p id="loadingText" class="text-sm font-medium text-slate-600">処理中...</p>
+    </div>
+
+    <!-- 結果テーブル -->
+    <section id="resultSection" class="hidden">
+      <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
+        <div class="flex items-center gap-2">
+          <h2 class="text-lg font-semibold text-slate-800">抽出結果一覧</h2>
+          <span class="text-xs text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200">
+            ⚠️ 黄色行は要確認・重複項目
+          </span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button onclick="selectDuplicateRows()"
+            class="px-3 py-1.5 border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg text-xs font-semibold">
+            重複行を選択
+          </button>
+          <button id="deleteSelectedBtn" onclick="deleteSelectedRows()" disabled
+            class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold">
+            チェックした予定を削除 (<span id="selectedCount">0</span>)
+          </button>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto border border-slate-200 rounded-lg mb-4">
+        <table class="w-full text-sm text-left text-slate-600">
+          <thead class="text-xs text-slate-700 bg-slate-100 border-b">
+            <tr>
+              <th class="px-3 py-2.5 text-center w-10">
+                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)" title="全選択 / 全解除">
+              </th>
+              <th class="px-3 py-2.5">状態</th>
+              <th class="px-3 py-2.5">行事名</th>
+              <th class="px-3 py-2.5">開始日</th>
+              <th class="px-3 py-2.5">終了日</th>
+              <th class="px-3 py-2.5">備考・重複理由</th>
+            </tr>
+          </thead>
+          <tbody id="eventTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="flex justify-end gap-3">
+        <button onclick="addRow()" class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 text-sm">
+          ＋ 行を追加
+        </button>
+        <button onclick="openConfirmModal()" class="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg text-sm">
+          Googleカレンダーへ一括登録
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 登録直前モーダル（カレンダー選択 ＆ 重複最終確認） -->
+  <div id="confirmModal" class="hidden fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      <h3 class="text-lg font-bold text-slate-900 mb-3">登録先カレンダーの選択と確認</h3>
+
+      <!-- カレンダー選択 -->
+      <div class="mb-4">
+        <div class="flex justify-between items-center mb-1">
+          <label for="calendarSelect" class="block text-sm font-semibold text-slate-700">登録先 Google カレンダー</label>
+          <button type="button" onclick="loadCalendars(true)" class="text-xs text-indigo-600 hover:underline">
+            一覧を再読込
+          </button>
+        </div>
+        <select id="calendarSelect" onchange="handleCalendarChange()"
+          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white">
+          <option value="__manual__">（カレンダー ID を直接入力する）</option>
+        </select>
+        <input type="text" id="calendarIdInput" value="primary" onchange="runModalDuplicateCheck()"
+          placeholder="primary または共有カレンダー ID"
+          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm mt-2">
+      </div>
+
+      <!-- 選択カレンダーとの重複チェック結果表示 -->
+      <div id="modalCheckBox" class="mb-4 p-3 rounded-lg border text-xs bg-slate-50 border-slate-200 text-slate-700">
+        <div id="modalMessage" class="font-semibold whitespace-pre-line"></div>
+        <ul id="modalDuplicateList" class="hidden mt-2 list-disc list-inside space-y-1 max-h-36 overflow-y-auto"></ul>
+      </div>
+
+      <label class="flex items-center gap-2 text-sm text-slate-700 mb-6 cursor-pointer">
+        <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded border-slate-300">
+        <span>重複する予定はスキップして登録する（推奨）</span>
+      </label>
+
+      <div class="flex justify-end gap-3">
+        <button onclick="closeConfirmModal()" class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 text-sm">
+          戻る
+        </button>
+        <button id="modalRegisterBtn" onclick="executeRegister()"
+          class="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium rounded-lg text-sm">
+          登録を実行する
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+    const MIME_TYPES = {
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      xls: 'application/vnd.ms-excel',
+      ods: 'application/vnd.oasis.opendocument.spreadsheet',
+      csv: 'text/csv',
+      tsv: 'text/plain',
+      txt: 'text/plain',
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp'
+    };
+
+    let eventsData = [];
+    let calendarsLoaded = false;
+
+    // 1. ファイル読み取り ＆ AI解析（この時点ではファイル内重複・形式のみチェック）
+    async function analyzeFile() {
+      const file = document.getElementById('fileInput').files[0];
+      if (!file) return showBanner('ファイルを選択してください。', 'error');
+      if (file.size > MAX_FILE_SIZE_BYTES) return showBanner('ファイルサイズは 5MB 以下にしてください。', 'error');
+
+      showBanner('', '');
+      setLoading(true, 'AI で解析中...');
+      document.getElementById('resultSection').classList.add('hidden');
+
+      try {
+        const fileData = await readFileAsBase64(file);
+        callGasFn(
+          'importCalendarEvents',
+          {
+            fileBase64: fileData.base64,
+            mimeType: fileData.mimeType,
+            fileName: file.name,
+            checkOnly: true
+          },
+          handleAnalyzeResponse,
+          () => setLoading(false)
+        );
+      } catch (err) {
+        setLoading(false);
+        showBanner('ファイル読込エラー: ' + err.message, 'error');
+      }
+    }
+
+    function handleAnalyzeResponse(res) {
+      if (!res || (!res.success && (!res.extractedEvents || res.extractedEvents.length === 0))) {
+        return showBanner((res && res.message) || '解析に失敗しました。', 'error');
+      }
+
+      const details = buildDetailMessages(res);
+      showBanner(res.message || '解析が完了しました。', res.hasDuplicates || details.length > 0 ? 'warn' : 'success', details);
+
+      eventsData = (res.extractedEvents || []).map((ev) => ({
+        title: ev.title || '',
+        startDate: ev.startDate || '',
+        endDate: ev.endDate || ev.startDate || '',
+        description: ev.description || '',
+        isDuplicate: Boolean(ev.isDuplicate),
+        duplicateReason: ev.isDuplicate ? ev.note || '重複あり' : '',
+        selected: false
+      }));
+
+      document.getElementById('resultSection').classList.remove('hidden');
+      renderTable();
+    }
+
+    // 2. テーブル描画・チェック削除・編集
+    function renderTable() {
+      const tbody = document.getElementById('eventTableBody');
+      tbody.innerHTML = '';
+
+      eventsData.forEach((item, index) => {
+        const dateError = checkDateError(item);
+        const isWarn = dateError || item.isDuplicate;
+        const badge = dateError
+          ? '<span class="text-rose-600 font-bold">⚠️ 要確認</span>'
+          : item.isDuplicate
+            ? '<span class="text-amber-600 font-bold">⚠️ 重複</span>'
+            : '<span class="text-emerald-600">正常</span>';
+        const hint = dateError ? '日付・行事名を確認してください' : item.duplicateReason;
+
+        const tr = document.createElement('tr');
+        tr.className = `border-b ${isWarn ? 'bg-amber-50/80 border-l-4 border-amber-400' : 'hover:bg-slate-50'}`;
+        tr.innerHTML = `
+          <td class="px-3 py-2 text-center">
+            <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleRowSelect(${index}, this.checked)">
+          </td>
+          <td class="px-3 py-2 whitespace-nowrap">${badge}</td>
+          <td class="px-2 py-2"><input type="text" value="${escapeHtml(item.title)}" onchange="updateData(${index}, 'title', this.value)" class="w-full border border-slate-300 rounded px-2 py-1"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.startDate)}" onchange="updateData(${index}, 'startDate', this.value)" class="border border-slate-300 rounded px-2 py-1"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="border border-slate-300 rounded px-2 py-1"></td>
+          <td class="px-2 py-2">
+            <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考" class="w-full border border-slate-300 rounded px-2 py-1 text-xs">
+            ${hint ? `<div class="text-xs text-amber-700 mt-1">${escapeHtml(hint)}</div>` : ''}
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      updateSelectionControls();
+    }
+
+    function checkDateError(item) {
+      return !item.title || !item.startDate || !item.endDate || new Date(item.startDate) > new Date(item.endDate);
+    }
+
+    function updateData(index, key, value) {
+      eventsData[index][key] = value;
+      if (key === 'title' || key === 'startDate' || key === 'endDate') {
+        eventsData[index].isDuplicate = false;
+        eventsData[index].duplicateReason = '';
+      }
+      renderTable();
+    }
+
+    function toggleRowSelect(index, checked) {
+      eventsData[index].selected = checked;
+      updateSelectionControls();
+    }
+
+    function toggleSelectAll(checked) {
+      eventsData.forEach((item) => {
+        item.selected = checked;
+      });
+      renderTable();
+    }
+
+    function selectDuplicateRows() {
+      eventsData.forEach((item) => {
+        item.selected = Boolean(item.isDuplicate);
+      });
+      renderTable();
+    }
+
+    function deleteSelectedRows() {
+      if (!eventsData.some((item) => item.selected)) return;
+      eventsData = eventsData.filter((item) => !item.selected);
+      renderTable();
+    }
+
+    function updateSelectionControls() {
+      const selectedCount = eventsData.filter((item) => item.selected).length;
+      document.getElementById('selectedCount').textContent = String(selectedCount);
+      document.getElementById('deleteSelectedBtn').disabled = selectedCount === 0;
+      document.getElementById('selectAllCheckbox').checked = eventsData.length > 0 && selectedCount === eventsData.length;
+    }
+
+    function addRow() {
+      const today = new Date().toISOString().split('T')[0];
+      eventsData.push({ title: '', startDate: today, endDate: today, description: '', isDuplicate: false, duplicateReason: '', selected: false });
+      renderTable();
+    }
+
+    // 3. 登録直前モーダル（カレンダー選択 ＆ 選択カレンダーとの重複チェック）
+    function openConfirmModal() {
+      if (eventsData.length === 0) return showBanner('登録する予定がありません。', 'error');
+      document.getElementById('confirmModal').classList.remove('hidden');
+
+      if (!calendarsLoaded) {
+        loadCalendars(false);
+      } else {
+        runModalDuplicateCheck();
+      }
+    }
+
+    function closeConfirmModal() {
+      document.getElementById('confirmModal').classList.add('hidden');
+    }
+
+    function getSelectedCalendarId() {
+      const sel = document.getElementById('calendarSelect').value;
+      return sel === '__manual__' ? document.getElementById('calendarIdInput').value.trim() : sel;
+    }
+
+    function handleCalendarChange() {
+      const isManual = document.getElementById('calendarSelect').value === '__manual__';
+      document.getElementById('calendarIdInput').classList.toggle('hidden', !isManual);
+      runModalDuplicateCheck();
+    }
+
+    function loadCalendars(forceReload) {
+      if (calendarsLoaded && !forceReload) return runModalDuplicateCheck();
+
+      setModalCheckState('登録先カレンダー一覧を取得中...', 'info', [], true);
+      callGasFn('getAvailableCalendars', undefined, (res) => {
+        if (!res || !res.success) {
+          setModalCheckState((res && res.message) || 'カレンダー一覧を取得できませんでした。直接 ID を入力してください。', 'warn', [], false);
+          return;
+        }
+
+        const select = document.getElementById('calendarSelect');
+        select.innerHTML = '';
+        (res.calendars || []).forEach((cal) => {
+          const opt = document.createElement('option');
+          opt.value = cal.id;
+          opt.textContent = cal.isPrimary ? `${cal.name}（マイカレンダー）` : cal.name;
+          select.appendChild(opt);
+        });
+
+        const manualOpt = document.createElement('option');
+        manualOpt.value = '__manual__';
+        manualOpt.textContent = '（カレンダー ID を直接入力する）';
+        select.appendChild(manualOpt);
+
+        if ((res.calendars || []).length > 0) {
+          select.value = res.calendars[0].id;
+        }
+        calendarsLoaded = true;
+        handleCalendarChange();
+      }, () => {
+        setModalCheckState('カレンダー一覧取得に失敗しました。ID を直接入力してください。', 'warn', [], false);
+      });
+    }
+
+    function runModalDuplicateCheck() {
+      const calendarId = getSelectedCalendarId();
+      if (!calendarId) {
+        return setModalCheckState('登録先カレンダーを選択または入力してください。', 'warn', [], true);
+      }
+
+      setModalCheckState('選択したカレンダーとの重複を確認中...', 'info', [], true);
+      callGasFn(
+        'importCalendarEvents',
+        {
+          calendarId,
+          events: eventsData.map((e) => ({
+            title: e.title,
+            startDate: e.startDate,
+            endDate: e.endDate,
+            isAllDay: true,
+            description: e.description
+          })),
+          checkOnly: true
+        },
+        (res) => {
+          if (!res) return setModalCheckState('重複確認の結果を取得できませんでした。', 'error', [], false);
+
+          // 裏のテーブル側にも選択カレンダーでの重複結果を同期する
+          if (Array.isArray(res.extractedEvents) && res.extractedEvents.length === eventsData.length) {
+            res.extractedEvents.forEach((ev, idx) => {
+              eventsData[idx].isDuplicate = Boolean(ev.isDuplicate);
+              eventsData[idx].duplicateReason = ev.isDuplicate ? ev.note || '重複あり' : '';
+            });
+            renderTable();
+          }
+
+          const details = buildDetailMessages(res);
+          const type = !res.success ? 'error' : res.hasDuplicates || details.length > 0 ? 'warn' : 'success';
+          setModalCheckState(res.message || `合計 ${eventsData.length} 件を登録します。`, type, details, false);
+        },
+        () => {
+          setModalCheckState('重複チェック中に通信エラーが発生しました。', 'error', [], false);
+        }
+      );
+    }
+
+    function executeRegister() {
+      const calendarId = getSelectedCalendarId();
+      const file = document.getElementById('fileInput').files[0];
+      if (!calendarId) return setModalCheckState('登録先カレンダーを選択してください。', 'error', [], false);
+
+      closeConfirmModal();
+      setLoading(true, 'Google カレンダーへ一括登録中...');
+      callGasFn(
+        'importCalendarEvents',
+        {
+          calendarId,
+          events: eventsData.map((e) => ({
+            title: e.title,
+            startDate: e.startDate,
+            endDate: e.endDate,
+            isAllDay: true,
+            description: e.description
+          })),
+          fileName: file ? file.name : '',
+          checkOnly: false,
+          skipDuplicates: document.getElementById('skipDuplicatesCheckbox').checked
+        },
+        (res) => {
+          if (!res) return showBanner('サーバーから応答がありませんでした。', 'error');
+          const details = (res.errors || []).map((err) => `${err.title || 'エラー'}: ${err.reason}`);
+          showBanner(res.message || '登録が完了しました。', !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success', details);
+        },
+        () => setLoading(false)
+      );
+    }
+
+    // 共通ユーティリティ
+    function callGasFn(fnName, arg, onSuccess, onDoneOrError) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        if (onDoneOrError) onDoneOrError();
+        return showBanner('GAS Web アプリ環境上で実行してください。', 'warn');
+      }
+      const runner = google.script.run
+        .withSuccessHandler((res) => {
+          if (onDoneOrError) onDoneOrError();
+          onSuccess(res);
+        })
+        .withFailureHandler((err) => {
+          if (onDoneOrError) onDoneOrError();
+          showBanner('通信エラー: ' + (err && err.message ? err.message : String(err)), 'error');
+        });
+      arg === undefined ? runner[fnName]() : runner[fnName](arg);
+    }
+
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const dataUrl = String(e.target.result || '');
+          const ext = (file.name.split('.').pop() || '').toLowerCase();
+          resolve({
+            base64: dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl,
+            mimeType: MIME_TYPES[ext] || file.type || 'application/octet-stream'
+          });
+        };
+        reader.onerror = () => reject(new Error('ファイル読み込みに失敗しました。'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function buildDetailMessages(res) {
+      const details = [];
+      (res.duplicates || []).forEach((dup) => details.push(dup.reason || `[${dup.startDate}] ${dup.title}（重複）`));
+      (res.errors || []).forEach((err) => details.push(`形式エラー（${err.title || '不明'}）: ${err.reason}`));
+      return details;
+    }
+
+    function setLoading(isLoading, text) {
+      document.getElementById('analyzeBtn').disabled = isLoading;
+      document.getElementById('loadingText').textContent = text || '処理中...';
+      document.getElementById('loading').classList.toggle('hidden', !isLoading);
+    }
+
+    function setModalCheckState(message, type, details, disableSubmit) {
+      const box = document.getElementById('modalCheckBox');
+      const msgEl = document.getElementById('modalMessage');
+      const listEl = document.getElementById('modalDuplicateList');
+      const styles = {
+        info: 'bg-slate-50 border-slate-200 text-slate-700',
+        warn: 'bg-amber-50 border-amber-200 text-amber-800',
+        error: 'bg-rose-50 border-rose-200 text-rose-700',
+        success: 'bg-emerald-50 border-emerald-200 text-emerald-700'
+      };
+      box.className = `mb-4 p-3 rounded-lg border text-xs ${styles[type] || styles.info}`;
+      msgEl.textContent = message;
+      renderDetailList(listEl, details);
+      document.getElementById('modalRegisterBtn').disabled = Boolean(disableSubmit);
+    }
+
+    function showBanner(message, type, details) {
+      const el = document.getElementById('statusBanner');
+      const msgEl = document.getElementById('statusMessage');
+      const listEl = document.getElementById('statusDetailList');
+
+      if (!message) {
+        el.className = 'hidden mb-6 p-4 rounded-lg border text-sm';
+        msgEl.textContent = '';
+        renderDetailList(listEl, []);
+        return;
+      }
+
+      const styles = {
+        error: 'bg-rose-50 border-rose-200 text-rose-700',
+        warn: 'bg-amber-50 border-amber-200 text-amber-800',
+        success: 'bg-emerald-50 border-emerald-200 text-emerald-700'
+      };
+      el.className = `mb-6 p-4 rounded-lg border text-sm ${styles[type] || styles.success}`;
+      msgEl.textContent = message;
+      renderDetailList(listEl, details);
+    }
+
+    function renderDetailList(listEl, details) {
+      listEl.innerHTML = '';
+      if (Array.isArray(details) && details.length > 0) {
+        details.forEach((text) => {
+          const li = document.createElement('li');
+          li.textContent = text;
+          listEl.appendChild(li);
+        });
+        listEl.classList.remove('hidden');
+      } else {
+        listEl.classList.add('hidden');
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+
+</html>
