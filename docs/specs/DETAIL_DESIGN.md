@@ -58,6 +58,9 @@
 | `GEMINI_API_KEY` | Gemini API キー | AI利用時 | 開発時は無料枠キー（架空データのみ）／本番は有料枠 |
 | `MOCK_GEMINI` | `true` 指定で AI 通信をモック化 | 任意 | タスク3で実装予定（日常開発・`npm test` 用） |
 | `GEMINI_MODEL` | Bot 用 Gemini モデル上書き | 任意 | タスク3で実装予定（既定: `gemini-3.5-flash-lite`） |
+| `GEMINI_TIMEOUT_MS` | Gemini 抽出全体の制限時間（ミリ秒） | 任意 | 既定 30000。過負荷時の無制限リトライで1分以上固まるのを防ぐ（2026-12-01） |
+| `GEMINI_MAX_ATTEMPTS` | 過負荷時（429/5xx）の試行回数（初回を含む） | 任意 | 既定 2（1回だけリトライ）。SDK 既定は5回・最大60秒間隔（2026-12-01） |
+| `GOOGLE_API_TIMEOUT_MS` | Google Calendar API 1回あたりの制限時間（ミリ秒） | 任意 | 既定 20000。応答が止まっても無言で固まらないようにする（2026-12-02） |
 | `GOOGLE_SERVICE_ACCOUNT_EMAIL` | Google サービスアカウントメール | カレンダー時 | チーム共通アカウント（`akitacore.stamina@gmail.com`）で発行 |
 | `GOOGLE_PRIVATE_KEY` | Google サービスアカウント秘密鍵 | カレンダー時 | `\n` を含めダブルクォーテーションで1行記述 |
 | `CRON_SECRET` | `POST /cron/remind` 認証用シークレット | Cron利用時 | 任意のランダム文字列（`timingSafeEqual` で検証） |
@@ -77,10 +80,15 @@
 | **`SlackInstallation`**<br>(`slack_installations`) | `id` (PK), `appName`, `workspaceId`, `workspaceName`, `enterpriseId`, `botToken`, `botId`, `botUserId`, `botScopes`, `installedUserId`, `createdAt`, `updatedAt` | ワークスペースごとの Bot OAuth トークンを管理。`@@unique([appName, workspaceId])` により複数 Bot のトークンを分離保存 |
 | **`WorkspaceCalendarConfig`**<br>(`workspace_calendar_configs`) | `id` (PK), `workspaceId` (Unique), `googleCalendarId`, `reminderChannelId`, `updatedByUserId`, `createdAt`, `updatedAt` | ワークスペース単位の連携先 Google カレンダー ID とリマインド／外部通知先チャンネル ID を保持 |
 
-### 5.2 次期追加予定モデル（Phase 2 でマイグレーション追加予定）
-- **`WorkspaceCalendar`（`workspace_calendars`）**: `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け（`id`, `workspaceId`, `label`, `googleCalendarId`, `createdAt`, `updatedAt`）。既存 `WorkspaceCalendarConfig` への影響を隔離するため独立テーブルとする。
-- **`RegisteredCalendarEvent`（`registered_calendar_events`）**: `message-calendar-bot` の同一メッセージ重複登録防止・Slack 上での予定削除向け（`id`, `workspaceId`, `channelId`, `messageTs`, `googleCalendarId`, `googleEventId`, `registeredByUserId`, `deletedAt`, `createdAt`, `updatedAt`）。`(workspaceId, channelId, messageTs)` かつ `deletedAt IS NULL` で重複判定し、論理削除により削除後の再登録を許可する。
-- **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory` / TBD）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。
+### 5.2 追加済みモデル（マイグレーション `20261127120000_message_calendar_bot` 適用対象）
+- **`WorkspaceCalendar`** (`workspace_calendars`): `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け。`workspaceId` + `googleCalendarId` で一意、`label`（選択ボタン表示名）、`isDefault` を持つ。`isDefault` はそのワークスペースの既定カレンダーで、📅 リアクション時に選ばずに自動登録される（既定は1件だけ）。共有カレンダーが1件も無い場合は登録できず、旧単一カレンダー設定へのフォールバックは無い（2026-12-01 に廃止）。
+- **`CalendarEventRegistration`** (`calendar_event_registrations`): Bot 経由で登録した予定の記録。`workspaceId` + `channelId` + `messageTs` で重複判定し、`googleEventId` / `googleCalendarId` / `registrantUserId` / `status`（`registered` / `deleted`）を持つ。削除後に再登録できるよう、有効な登録だけを重複とみなす。
+
+### 5.2.1 廃止済みモデル（マイグレーション `20261201110000_remove_user_calendars` で削除）
+- **`UserCalendar`** (`user_calendars`): `message-calendar-bot` のマイカレンダー（ユーザー個人のカレンダー）登録向けに 2026-12-01 午前中に追加したが、同日にナーマの指示で廃止した。`prisma/migrations/20261201100000_user_calendars/` で作成したテーブルを `prisma/migrations/20261201110000_remove_user_calendars/` で削除する（ロールフォワード）。
+
+### 5.3 次期追加予定モデル（TBD：詳細設計確定後にマイグレーション追加）
+- **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory`）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。
 
 ---
 

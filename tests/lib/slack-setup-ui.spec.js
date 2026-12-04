@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, it, mock } from 'node:test';
 import {
   ACTION_CHECK_TODAY,
+  ACTION_DELETE_SHARED_CALENDAR,
   ACTION_OPEN_SETTINGS,
+  ACTION_OPEN_SHARED_CALENDAR,
   buildAppHomeView,
   buildSettingsModal,
+  buildSharedCalendarModal,
   registerSetupUiListeners,
   sendWelcomeSetupDm,
   VIEW_SETTINGS_MODAL,
+  VIEW_SHARED_CALENDAR_MODAL,
 } from '../../lib/slack-setup-ui.js';
 
 const createMockApp = () => {
@@ -127,6 +131,33 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].trigger_id, 'TRIG_1');
   });
 
+  it('should open the shared-calendar add modal from ACTION_OPEN_SETTINGS when includeSharedCalendars is true', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      { getWorkspaceCalendarConfig: mock.fn(async () => null) },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_OPEN_SETTINGS);
+    await handler({
+      ack: ackMock,
+      body: { trigger_id: 'TRIG_1', team: { id: 'W2' } },
+      context: { teamId: 'W2' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    // 旧単一設定のモーダルではなく、共有カレンダー追加モーダルが開く
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
+    const opened = fakeClient.views.open.mock.calls[0].arguments[0].view;
+    assert.strictEqual(opened.callback_id, VIEW_SHARED_CALENDAR_MODAL);
+    assert.strictEqual(opened.title.text, '共有カレンダーを追加');
+  });
+
   it('should ack, save config, and refresh Home view on modal submit', async () => {
     const app = createMockApp();
     const ackMock = mock.fn(async () => {});
@@ -244,5 +275,415 @@ describe('slack-setup-ui', () => {
         fetchFn: failingFetch,
       }),
     );
+  });
+
+  it('should build App Home view with a shared-calendars section when includeSharedCalendars is true', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'legacy@group.calendar.google.com' },
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+      includeSharedCalendars: true,
+      sharedCalendars: [
+        { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        { googleCalendarId: 'club@group.calendar.google.com', label: '部活', isDefault: false },
+      ],
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(serialized.includes('共有カレンダー'));
+    assert(serialized.includes('shared@group.calendar.google.com'));
+    assert(serialized.includes('全体行事'));
+    assert(serialized.includes('★既定'));
+    assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
+    assert(serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
+  });
+
+  it('should hide the legacy calendar status and settings button when includeSharedCalendars is true', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: { googleCalendarId: 'legacy@group.calendar.google.com' },
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+      includeSharedCalendars: true,
+      sharedCalendars: [{ googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true }],
+    });
+
+    const serialized = JSON.stringify(view);
+    // 旧単一カレンダー設定は共有カレンダー一本化のため表示しない（フォールバックに見えて紛らわしいため）
+    assert(!serialized.includes('連携中の Google カレンダーID'));
+    assert(!serialized.includes('legacy@group.calendar.google.com'));
+    assert(!serialized.includes(ACTION_OPEN_SETTINGS));
+    // 共有カレンダー欄は表示される
+    assert(serialized.includes('共有カレンダー'));
+    assert(serialized.includes('shared@group.calendar.google.com'));
+  });
+
+  it('should show the default auto-registration hint when a default shared calendar exists', () => {
+    const withDefault = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: true,
+      sharedCalendars: [
+        { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        { googleCalendarId: 'club@group.calendar.google.com', label: '部活', isDefault: false },
+      ],
+    });
+    assert(JSON.stringify(withDefault).includes('自動で登録されます'));
+
+    const withoutDefault = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: true,
+      sharedCalendars: [
+        { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: false },
+        { googleCalendarId: 'club@group.calendar.google.com', label: '部活', isDefault: false },
+      ],
+    });
+    assert(JSON.stringify(withoutDefault).includes('選べます'));
+  });
+
+  it('should show only the add button when no shared calendar is registered', () => {
+    const view = buildAppHomeView({
+      appName: 'message-calendar-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: true,
+      sharedCalendars: [],
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(serialized.includes('未登録'));
+    assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
+    assert(!serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
+  });
+
+  it('should hide the shared-calendars section when includeSharedCalendars is false', () => {
+    const view = buildAppHomeView({
+      appName: 'calendar-reminder-bot',
+      userId: 'U123',
+      config: null,
+      includeSharedCalendars: false,
+      sharedCalendars: [{ googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true }],
+    });
+
+    const serialized = JSON.stringify(view);
+    assert(!serialized.includes('共有カレンダー'));
+    assert(!serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
+  });
+
+  it('should build shared-calendar modal for add and edit modes', () => {
+    const addModal = buildSharedCalendarModal({ mode: 'add' });
+    assert.strictEqual(addModal.callback_id, VIEW_SHARED_CALENDAR_MODAL);
+    assert.strictEqual(addModal.title.text, '共有カレンダーを追加');
+    assert(addModal.private_metadata.includes('"mode":"add"'));
+    // 追加時はカレンダーIDの入力欄がある
+    assert(addModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
+
+    const editModal = buildSharedCalendarModal({
+      mode: 'edit',
+      calendar: { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+    });
+    assert.strictEqual(editModal.title.text, '共有カレンダーを編集');
+    assert(editModal.private_metadata.includes('"mode":"edit"'));
+    // 編集時はカレンダーIDが入力欄ではなく表示のみになる
+    assert(!editModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
+    assert(JSON.stringify(editModal).includes('shared@group.calendar.google.com'));
+    // 既定のカレンダーはチェックボックスの初期値に入る
+    const defaultBlock = editModal.blocks.find((block) => block.block_id === 'shared_calendar_default_block');
+    assert.strictEqual(defaultBlock.element.initial_options.length, 1);
+  });
+
+  it('should publish Home view with shared calendars on app_home_opened', async () => {
+    const app = createMockApp();
+    const getRowsMock = mock.fn(async () => [
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+    ]);
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: getRowsMock,
+        env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@example.com' },
+      },
+    );
+
+    const handler = app.handlers.events.get('app_home_opened');
+    await handler({
+      event: { tab: 'home', user: 'U1' },
+      context: { teamId: 'W1' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.deepEqual(getRowsMock.mock.calls[0].arguments, ['W1']);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+    const published = fakeClient.views.publish.mock.calls[0].arguments[0].view;
+    assert(JSON.stringify(published).includes('shared@group.calendar.google.com'));
+  });
+
+  it('should ack and open shared-calendar modal in add and edit modes', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const getRowsMock = mock.fn(async () => [
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+    ]);
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      { getWorkspaceCalendarRows: getRowsMock },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_OPEN_SHARED_CALENDAR);
+
+    // 追加モード
+    await handler({
+      ack: ackMock,
+      body: { trigger_id: 'TRIG_ADD', team: { id: 'W2' }, actions: [{ value: JSON.stringify({ mode: 'add' }) }] },
+      context: { teamId: 'W2' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].view.title.text, '共有カレンダーを追加');
+
+    // 編集モード（対象の行がモーダルに反映される）
+    await handler({
+      ack: ackMock,
+      body: {
+        trigger_id: 'TRIG_EDIT',
+        team: { id: 'W2' },
+        actions: [{ value: JSON.stringify({ mode: 'edit', calendarId: 'shared@group.calendar.google.com' }) }],
+      },
+      context: { teamId: 'W2' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(fakeClient.views.open.mock.calls[1].arguments[0].view.title.text, '共有カレンダーを編集');
+    assert(JSON.stringify(fakeClient.views.open.mock.calls[1].arguments[0].view).includes('全体行事'));
+  });
+
+  it('should validate access, save shared calendar with the summary as label, and refresh Home view', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const fetchInfoMock = mock.fn(async () => ({
+      id: 'shared@group.calendar.google.com',
+      summary: '全体行事カレンダー',
+      timeZone: 'Asia/Tokyo',
+    }));
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        fetchCalendarInfo: fetchInfoMock,
+        upsertWorkspaceCalendar: upsertMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: mock.fn(async () => []),
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        private_metadata: JSON.stringify({ mode: 'add', calendarId: '' }),
+        state: {
+          values: {
+            shared_calendar_id_block: { shared_calendar_id_input: { value: 'shared@group.calendar.google.com' } },
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '' } },
+            shared_calendar_default_block: {
+              shared_calendar_default_input: { selected_options: [{ value: 'is_default' }] },
+            },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(fetchInfoMock.mock.callCount(), 1);
+    // 表示名が空の場合は Google カレンダーの名前が使われる
+    assert.deepEqual(upsertMock.mock.calls[0].arguments, [
+      'W3',
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事カレンダー', isDefault: true },
+    ]);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+  });
+
+  it('should show an inline error and not save when the shared calendar is inaccessible', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const fetchInfoMock = mock.fn(async () => {
+      throw new Error('Google カレンダーへアクセスできません。');
+    });
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        fetchCalendarInfo: fetchInfoMock,
+        upsertWorkspaceCalendar: upsertMock,
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        private_metadata: JSON.stringify({ mode: 'add', calendarId: '' }),
+        state: {
+          values: {
+            shared_calendar_id_block: { shared_calendar_id_input: { value: 'bad@group.calendar.google.com' } },
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '' } },
+            shared_calendar_default_block: { shared_calendar_default_input: { selected_options: [] } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.calls[0].arguments[0].response_action, 'errors');
+    assert.strictEqual(upsertMock.mock.callCount(), 0);
+  });
+
+  it('should save a shared-calendar edit without re-checking Google access', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const fetchInfoMock = mock.fn(async () => ({ id: 'shared@group.calendar.google.com', summary: '全体行事' }));
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        fetchCalendarInfo: fetchInfoMock,
+        upsertWorkspaceCalendar: upsertMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: mock.fn(async () => []),
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);
+    await handler({
+      ack: ackMock,
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        private_metadata: JSON.stringify({ mode: 'edit', calendarId: 'shared@group.calendar.google.com' }),
+        state: {
+          values: {
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '全体行事（新）' } },
+            shared_calendar_default_block: { shared_calendar_default_input: { selected_options: [] } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    // 編集時は ID が変わらないため Google へのアクセス確認はしない
+    assert.strictEqual(fetchInfoMock.mock.callCount(), 0);
+    assert.deepEqual(upsertMock.mock.calls[0].arguments, [
+      'W3',
+      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事（新）', isDefault: false },
+    ]);
+  });
+
+  it('should delete a shared calendar, refresh Home view, and DM the user', async () => {
+    const app = createMockApp();
+    const ackMock = mock.fn(async () => {});
+    const deleteMock = mock.fn(async () => 1);
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        deleteWorkspaceCalendar: deleteMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: mock.fn(async () => [
+          { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+        ]),
+        env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@example.com' },
+      },
+    );
+
+    const handler = app.handlers.actions.get(ACTION_DELETE_SHARED_CALENDAR);
+    await handler({
+      ack: ackMock,
+      body: {
+        team: { id: 'W4' },
+        user: { id: 'U4' },
+        actions: [{ value: JSON.stringify({ calendarId: 'shared@group.calendar.google.com' }) }],
+      },
+      context: { teamId: 'W4' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(ackMock.mock.callCount(), 1);
+    assert.deepEqual(deleteMock.mock.calls[0].arguments, ['W4', 'shared@group.calendar.google.com']);
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('全体行事'));
+  });
+
+  it('should log error and DM the user when shared-calendar save fails after ack', async () => {
+    const app = createMockApp();
+    const saveError = new Error('DB down');
+    const upsertMock = mock.fn(async () => {
+      throw saveError;
+    });
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'message-calendar-bot', includeReminderOptions: false, includeSharedCalendars: true },
+      {
+        fetchCalendarInfo: mock.fn(async () => ({ id: 'shared@group.calendar.google.com', summary: '全体行事' })),
+        upsertWorkspaceCalendar: upsertMock,
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: mock.fn(async () => []),
+        env: {},
+      },
+    );
+
+    const handler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);
+    await handler({
+      ack: mock.fn(async () => {}),
+      body: { team: { id: 'W3' }, user: { id: 'U3' } },
+      context: { teamId: 'W3' },
+      view: {
+        private_metadata: JSON.stringify({ mode: 'add', calendarId: '' }),
+        state: {
+          values: {
+            shared_calendar_id_block: { shared_calendar_id_input: { value: 'shared@group.calendar.google.com' } },
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '全体行事' } },
+            shared_calendar_default_block: { shared_calendar_default_input: { selected_options: [] } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.calls[0].arguments[0], saveError);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('保存に失敗しました'));
   });
 });
