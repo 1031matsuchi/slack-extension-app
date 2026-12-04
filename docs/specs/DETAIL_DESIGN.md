@@ -77,9 +77,10 @@
 | **`SlackInstallation`**<br>(`slack_installations`) | `id` (PK), `appName`, `workspaceId`, `workspaceName`, `enterpriseId`, `botToken`, `botId`, `botUserId`, `botScopes`, `installedUserId`, `createdAt`, `updatedAt` | ワークスペースごとの Bot OAuth トークンを管理。`@@unique([appName, workspaceId])` により複数 Bot のトークンを分離保存 |
 | **`WorkspaceCalendarConfig`**<br>(`workspace_calendar_configs`) | `id` (PK), `workspaceId` (Unique), `googleCalendarId`, `reminderChannelId`, `updatedByUserId`, `createdAt`, `updatedAt` | ワークスペース単位の連携先 Google カレンダー ID とリマインド／外部通知先チャンネル ID を保持 |
 
-### 5.2 次期追加予定モデル（TBD：詳細設計確定後にマイグレーション追加）
-- **複数カレンダー対応テーブル / カラム**: `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け（新規テーブル `workspace_calendars` または既存テーブル拡張を今後決定）。
-- **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory`）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。
+### 5.2 次期追加予定モデル（Phase 2 でマイグレーション追加予定）
+- **`WorkspaceCalendar`（`workspace_calendars`）**: `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け（`id`, `workspaceId`, `label`, `googleCalendarId`, `createdAt`, `updatedAt`）。既存 `WorkspaceCalendarConfig` への影響を隔離するため独立テーブルとする。
+- **`RegisteredCalendarEvent`（`registered_calendar_events`）**: `message-calendar-bot` の同一メッセージ重複登録防止・Slack 上での予定削除向け（`id`, `workspaceId`, `channelId`, `messageTs`, `googleCalendarId`, `googleEventId`, `registeredByUserId`, `deletedAt`, `createdAt`, `updatedAt`）。`(workspaceId, channelId, messageTs)` かつ `deletedAt IS NULL` で重複判定し、論理削除により削除後の再登録を許可する。
+- **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory` / TBD）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。
 
 ---
 
