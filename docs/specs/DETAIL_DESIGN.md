@@ -56,8 +56,8 @@
 | :--- | :--- | :---: | :--- |
 | `DATABASE_URL` | MySQL / TiDB 接続 URL | DB利用時 | ローカル: `mysql://root:@localhost:3306/slack_app_db` |
 | `GEMINI_API_KEY` | Gemini API キー | AI利用時 | 開発時は無料枠キー（架空データのみ）／本番は有料枠 |
-| `MOCK_GEMINI` | `true` 指定で AI 通信をモック化 | 任意 | タスク3で実装予定（日常開発・`npm test` 用） |
-| `GEMINI_MODEL` | Bot 用 Gemini モデル上書き | 任意 | タスク3で実装予定（既定: `gemini-3.5-flash-lite`） |
+| `MOCK_GEMINI` | `true` 指定で AI 通信をモック化 | 任意 | 実装済み（日常開発・`npm test` 用） |
+| `GEMINI_MODEL` | Bot 用 Gemini モデル上書き | 任意 | 実装済み（既定: `gemini-3.5-flash-lite`） |
 | `GEMINI_TIMEOUT_MS` | Gemini 抽出全体の制限時間（ミリ秒） | 任意 | 既定 30000。過負荷時の無制限リトライで1分以上固まるのを防ぐ（2026-12-01） |
 | `GEMINI_MAX_ATTEMPTS` | 過負荷時（429/5xx）の試行回数（初回を含む） | 任意 | 既定 2（1回だけリトライ）。SDK 既定は5回・最大60秒間隔（2026-12-01） |
 | `GOOGLE_API_TIMEOUT_MS` | Google Calendar API 1回あたりの制限時間（ミリ秒） | 任意 | 既定 20000。応答が止まっても無言で固まらないようにする（2026-12-02） |
@@ -84,8 +84,8 @@
 - **`WorkspaceCalendar`** (`workspace_calendars`): `message-calendar-bot` のワークスペース内複数カレンダー選択機能向け。`workspaceId` + `googleCalendarId` で一意、`label`（選択ボタン表示名）、`isDefault` を持つ。`isDefault` はそのワークスペースの既定カレンダーで、📅 リアクション時に選ばずに自動登録される（既定は1件だけ）。共有カレンダーが1件も無い場合は登録できず、旧単一カレンダー設定へのフォールバックは無い（2026-12-01 に廃止）。
 - **`CalendarEventRegistration`** (`calendar_event_registrations`): Bot 経由で登録した予定の記録。`workspaceId` + `channelId` + `messageTs` で重複判定し、`googleEventId` / `googleCalendarId` / `registrantUserId` / `status`（`registered` / `deleted`）を持つ。削除後に再登録できるよう、有効な登録だけを重複とみなす。
 
-### 5.2.1 廃止済みモデル（マイグレーション `20261201110000_remove_user_calendars` で削除）
-- **`UserCalendar`** (`user_calendars`): `message-calendar-bot` のマイカレンダー（ユーザー個人のカレンダー）登録向けに 2026-12-01 午前中に追加したが、同日にナーマの指示で廃止した。`prisma/migrations/20261201100000_user_calendars/` で作成したテーブルを `prisma/migrations/20261201110000_remove_user_calendars/` で削除する（ロールフォワード）。
+### 5.2.1 廃止済みモデル（設計経緯メモ）
+- **`UserCalendar`** (`user_calendars`): `message-calendar-bot` のマイカレンダー（ユーザー個人のカレンダー）登録向けに 2026-12-01 午前中に検討・試作したが、同日に廃止して共有カレンダー一本化とした（最終的に `prisma/schema.prisma` および `prisma/migrations/` へは含めず、現行マイグレーションは `20261113060830_init` と `20261127120000_message_calendar_bot` のみ）。
 
 ### 5.3 次期追加予定モデル（TBD：詳細設計確定後にマイグレーション追加）
 - **外部アプリ通知済み識別子テーブル**（仮称：`ExternalNotificationHistory`）: `sourceId` + `workspaceId` + `externalEventId` で重複通知を防止。
