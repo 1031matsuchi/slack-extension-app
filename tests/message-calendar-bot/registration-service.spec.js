@@ -1007,4 +1007,134 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(registerFn.mock.callCount(), 0);
     assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
   });
+
+  it('should auto-skip registration when an exact duplicate event already exists in handleReactionAdded', async () => {
+    const insertEventFn = mock.fn(async () => ({ id: 'evt_should_not_create' }));
+    const findSimilarEventsFn = mock.fn(async () => [
+      {
+        id: 'evt_existing',
+        title: TIMED_EVENT.title,
+        start: { dateTime: TIMED_EVENT.startDateTime },
+        end: { dateTime: TIMED_EVENT.endDateTime },
+        htmlLink: 'https://calendar.google.com/event?eid=evt_existing',
+        matchedKeywords: [],
+        isExactMatch: true,
+      },
+    ]);
+
+    const result = await handleReactionAdded(
+      {
+        event: {
+          reaction: 'calendar',
+          user: 'U_REACTOR',
+          event_ts: '1700000001.000000',
+          item: { type: 'message', channel: 'C123', ts: '1700000000.000999' },
+        },
+        context: { teamId: 'W_TEAM_1' },
+        client: fakeClient,
+        logger: fakeLogger,
+      },
+      {
+        extractEventFn: mock.fn(async () => ({ ...TIMED_EVENT })),
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        findSimilarEventsFn,
+        insertEventFn,
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'exact-duplicate');
+    assert.strictEqual(insertEventFn.mock.callCount(), 0);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('スキップ'));
+  });
+
+  it('should auto-skip registration when an exact duplicate event already exists in handleSelectCalendar', async () => {
+    const registerFn = mock.fn(async () => ({ registrationId: 2, googleEventId: 'evt_2' }));
+    const respond = mock.fn(async () => ({}));
+    const findSimilarEventsFn = mock.fn(async () => [
+      {
+        id: 'evt_existing',
+        title: TIMED_EVENT.title,
+        start: { dateTime: TIMED_EVENT.startDateTime },
+        end: { dateTime: TIMED_EVENT.endDateTime },
+        htmlLink: 'https://calendar.google.com/event?eid=evt_existing',
+        matchedKeywords: [],
+        isExactMatch: true,
+      },
+    ]);
+    const value = JSON.stringify({
+      kind: 'select-calendar',
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      reactorUserId: 'U_REACTOR',
+      calendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      event: { ...TIMED_EVENT },
+    });
+
+    const result = await handleSelectCalendar(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_TEAM_1' }, user: { id: 'U_REACTOR' }, actions: [{ value }] },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {
+        registerFn,
+        findSimilarEventsFn,
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'exact-duplicate');
+    assert.strictEqual(registerFn.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.callCount(), 1);
+    assert(respond.mock.calls[0].arguments[0].text.includes('スキップ'));
+  });
+
+  it('should post confirmation buttons when another event overlaps the same time slot with a different title', async () => {
+    const insertEventFn = mock.fn(async () => ({ id: 'evt_should_wait' }));
+    const findSimilarEventsFn = mock.fn(async () => [
+      {
+        id: 'evt_other',
+        title: '別の会議',
+        start: { dateTime: TIMED_EVENT.startDateTime },
+        end: { dateTime: TIMED_EVENT.endDateTime },
+        matchedKeywords: [],
+        isExactMatch: false,
+        isTimeOverlap: true,
+      },
+    ]);
+
+    const result = await handleReactionAdded(
+      {
+        event: {
+          reaction: 'calendar',
+          user: 'U_REACTOR',
+          event_ts: '1700000001.000000',
+          item: { type: 'message', channel: 'C123', ts: '1700000000.001000' },
+        },
+        context: { teamId: 'W_TEAM_1' },
+        client: fakeClient,
+        logger: fakeLogger,
+      },
+      {
+        extractEventFn: mock.fn(async () => ({ ...TIMED_EVENT })),
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        findSimilarEventsFn,
+        insertEventFn,
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'awaiting-similar-confirmation');
+    assert.strictEqual(insertEventFn.mock.callCount(), 0);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
+    const sectionText = fakeClient.chat.postMessage.mock.calls[0].arguments[0].blocks[0].text.text;
+    assert(sectionText.includes('同じ時間帯に別の予定がすでに登録されています'));
+    assert(sectionText.includes('同じ時間帯に重なっています'));
+  });
 });

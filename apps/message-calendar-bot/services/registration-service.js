@@ -310,6 +310,30 @@ const toSummaryEvent = (item) => {
 };
 
 /**
+ * 完全一致の予定（同じ日時・同じタイトル）が見つかったときの重複スキップ通知用 Block Kit を構築する
+ * 同じ予定の二重登録を防ぐため、確認ボタンは出さずに自動で弾いた旨を案内する
+ *
+ * @param {object} event - 新規登録しようとした予定データ
+ * @param {Array<object>} exactEvents - findSimilarEvents が返した完全一致予定の一覧
+ * @param {object} calendar - 登録先カレンダー
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildExactDuplicateBlocks = (event, exactEvents, calendar) => {
+  const lines = [
+    '⚠️ 同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+    `対象カレンダー: ${calendar.label}`,
+    `対象予定: ${formatEventSummary(event)}`,
+    '登録済み:',
+  ];
+  for (const item of exactEvents) {
+    const summary = formatEventSummary(toSummaryEvent(item));
+    const link = item.htmlLink ? ` (<${item.htmlLink}|Google カレンダーで開く>)` : '';
+    lines.push(`• ${summary}${link}`);
+  }
+  return [{ type: 'section', text: { type: 'mrkdwn', text: lines.join('\n') } }];
+};
+
+/**
  * 似た予定が見つかったときの確認用 Block Kit を構築する
  * 新しい予定と、すでに登録済みの似た予定を並べ、3つの選択肢ボタンを出す
  *
@@ -319,13 +343,23 @@ const toSummaryEvent = (item) => {
  * @returns {Array<object>} Block Kit の blocks
  */
 const buildSimilarConfirmBlocks = (event, similarEvents, base) => {
-  const lines = ['⚠️ 似た予定がすでに登録されています。', `新: ${formatEventSummary(event)}`, '登録済み:'];
+  const isTimeOverlapOnly =
+    similarEvents.length > 0 &&
+    similarEvents.every((item) => item?.isTimeOverlap && (!item?.matchedKeywords || item.matchedKeywords.length === 0));
+  const heading = isTimeOverlapOnly
+    ? '⚠️ 同じ時間帯に別の予定がすでに登録されています。'
+    : '⚠️ 似た予定がすでに登録されています。';
+  const lines = [heading, `新: ${formatEventSummary(event)}`, '登録済み:'];
   for (const item of similarEvents) {
     const summary = formatEventSummary(toSummaryEvent(item));
-    // キーワード一致で検出された場合は、なぜ似ていると判断したか分かるよう一致したキーワードを表示する
-    const keywordNote =
-      item.matchedKeywords?.length > 0 ? `（キーワード「${item.matchedKeywords.join('」「')}」が一致）` : '';
-    lines.push(`• ${summary}${keywordNote}`);
+    // キーワード一致・時間重複のどちらで検出されたか分かるよう理由を添える
+    const reasonNote =
+      item.matchedKeywords?.length > 0
+        ? `（キーワード「${item.matchedKeywords.join('」「')}」が一致）`
+        : item.isTimeOverlap
+          ? '（同じ時間帯に重なっています）'
+          : '';
+    lines.push(`• ${summary}${reasonNote}`);
   }
   const elements = [
     {
@@ -738,6 +772,16 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         deps,
       );
       logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
+      const exactMatches = similar.filter((item) => item?.isExactMatch);
+      if (exactMatches.length > 0) {
+        await client.chat.postMessage({
+          channel: channelId,
+          thread_ts: messageTs,
+          text: '同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+          blocks: buildExactDuplicateBlocks(extracted, exactMatches, targetCalendar),
+        });
+        return { outcome: 'exact-duplicate' };
+      }
       if (similar.length > 0) {
         await client.chat.postMessage({
           channel: channelId,
@@ -855,6 +899,14 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
       { workspaceId: value.workspaceId, event: value.event, calendar, logger },
       deps,
     );
+    const exactMatches = similar.filter((item) => item?.isExactMatch);
+    if (exactMatches.length > 0) {
+      await respond?.({
+        text: '同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+        blocks: buildExactDuplicateBlocks(value.event, exactMatches, calendar),
+      });
+      return { outcome: 'exact-duplicate' };
+    }
     if (similar.length > 0) {
       await respond?.({
         text: '似た予定がすでに登録されています。どうしますか？',
