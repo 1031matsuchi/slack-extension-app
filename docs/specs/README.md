@@ -11,7 +11,6 @@
 | [`REQUIREMENTS.md`](REQUIREMENTS.md) | プロジェクト全体の目的（Why）・実現すること（What）・スコープ・非機能要件 | 全員（最初に読む文書） |
 | [`gas-importer-requirements.md`](gas-importer-requirements.md) | 年間行事予定インポーター（GAS Web アプリ）の個別要件定義書 | GAS 班・リーダー |
 | [`message-calendar-bot-requirements.md`](message-calendar-bot-requirements.md) | Slack 予定登録 Bot（`message-calendar-bot`）の個別要件定義書 | Bot 班・リーダー |
-| [`calendar-reminder-bot-requirements.md`](calendar-reminder-bot-requirements.md) | 予定リマインド・外部連携通知 Bot（`calendar-reminder-bot`）の個別要件定義書 | リマインダー班・リーダー |
 | [`BASIC_DESIGN.md`](BASIC_DESIGN.md) | システム全体像・技術スタック・不変条件・レイヤ責務・外部連携 API 叩き台・開発プロセス | 開発メンバー / レビュアー |
 | [`DETAIL_DESIGN.md`](DETAIL_DESIGN.md) | ディレクトリ構成・主要 I/F・環境変数・DB スキーマ・シーケンス図（軽量・ハイブリッド型） | 開発メンバー / レビュアー |
 | [`diagrams/architecture.drawio`](diagrams/architecture.drawio) | システム全体アーキテクチャ図（Draw.io） | 全員 |
