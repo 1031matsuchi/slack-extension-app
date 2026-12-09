@@ -41,16 +41,14 @@
       <p id="loadingText" class="text-sm font-medium text-slate-600">処理中...</p>
     </div>
 
-    <!-- 結果テーブル -->
+    <!-- 結果テーブル（長期・重複・要確認のみ表示） -->
     <section id="resultSection" class="hidden">
       <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
-        <div class="flex items-center gap-2">
-          <h2 class="text-lg font-semibold text-slate-800">抽出結果一覧</h2>
-          <span class="text-xs text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200">
-            ⚠️ 黄色行は要確認・重複項目
-          </span>
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-lg font-semibold text-slate-800">要確認予定の確認（長期・重複・エラー）</h2>
+          <span id="reviewSummaryBadge" class="text-xs text-slate-700 bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200"></span>
         </div>
-        <div class="flex items-center gap-2">
+        <div id="reviewActionButtons" class="flex items-center gap-2">
           <button onclick="selectDuplicateRows()"
             class="px-3 py-1.5 border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg text-xs font-semibold">
             重複行を選択
@@ -62,18 +60,20 @@
         </div>
       </div>
 
-      <div class="overflow-x-auto border border-slate-200 rounded-lg mb-4">
+      <div id="noReviewNotice" class="hidden mb-4 p-4 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-sm"></div>
+
+      <div id="eventTableContainer" class="overflow-x-auto border border-slate-200 rounded-lg mb-4">
         <table class="w-full text-sm text-left text-slate-600">
           <thead class="text-xs text-slate-700 bg-slate-100 border-b">
             <tr>
               <th class="px-3 py-2.5 text-center w-10">
                 <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)" title="全選択 / 全解除">
               </th>
-              <th class="px-3 py-2.5">状態</th>
+              <th class="px-3 py-2.5">確認理由</th>
               <th class="px-3 py-2.5">行事名</th>
               <th class="px-3 py-2.5">開始日</th>
               <th class="px-3 py-2.5">終了日</th>
-              <th class="px-3 py-2.5">備考・重複理由</th>
+              <th class="px-3 py-2.5">備考・詳細</th>
             </tr>
           </thead>
           <tbody id="eventTableBody"></tbody>
@@ -189,9 +189,6 @@
         return showBanner((res && res.message) || '解析に失敗しました。', 'error');
       }
 
-      const details = buildDetailMessages(res);
-      showBanner(res.message || '解析が完了しました。', res.hasDuplicates || details.length > 0 ? 'warn' : 'success', details);
-
       eventsData = (res.extractedEvents || []).map((ev) => ({
         title: ev.title || '',
         startDate: ev.startDate || '',
@@ -199,30 +196,74 @@
         description: ev.description || '',
         isDuplicate: Boolean(ev.isDuplicate),
         duplicateReason: ev.isDuplicate ? ev.note || '重複あり' : '',
-        selected: false
+        selected: false,
+        keepVisible: false
       }));
 
+      const visibleEntries = getVisibleEventEntries();
+      const normalCount = eventsData.length - visibleEntries.length;
+      const longTermDetails = eventsData
+        .filter((item) => !checkDateError(item) && !item.isDuplicate && isLongTermEvent(item))
+        .map((item) => `長期予定（${getEventDurationDays(item)}日間）: [${item.startDate}〜${item.endDate}] ${item.title}`);
+      const details = buildDetailMessages(res).concat(longTermDetails);
+
+      const summaryMessage =
+        visibleEntries.length > 0
+          ? `全 ${eventsData.length} 件を抽出しました（要確認・長期・重複: ${visibleEntries.length} 件／そのまま登録可能な通常予定 ${normalCount} 件は確認表示を省略しています）。`
+          : `✅ 全 ${eventsData.length} 件を抽出しました。長期予定・重複・エラーなどの確認対象はありません。そのまま「Googleカレンダーへ一括登録」へ進めます。`;
+
+      showBanner(summaryMessage, visibleEntries.length > 0 || details.length > 0 ? 'warn' : 'success', details);
       document.getElementById('resultSection').classList.remove('hidden');
       renderTable();
     }
 
-    // 2. テーブル描画・チェック削除・編集
+    // 2. テーブル描画・チェック削除・編集（長期・重複・形式エラー等のみ表示）
     function renderTable() {
       const tbody = document.getElementById('eventTableBody');
       tbody.innerHTML = '';
 
-      eventsData.forEach((item, index) => {
+      const visibleEntries = getVisibleEventEntries();
+      const normalCount = eventsData.length - visibleEntries.length;
+      document.getElementById('reviewSummaryBadge').textContent =
+        `確認対象: ${visibleEntries.length} 件 ／ 通常予定（表示省略・登録対象）: ${normalCount} 件`;
+
+      const hasVisible = visibleEntries.length > 0;
+      document.getElementById('eventTableContainer').classList.toggle('hidden', !hasVisible);
+      document.getElementById('reviewActionButtons').classList.toggle('hidden', !hasVisible);
+      const noReviewEl = document.getElementById('noReviewNotice');
+      noReviewEl.classList.toggle('hidden', hasVisible);
+      if (!hasVisible) {
+        noReviewEl.textContent = `要確認・長期・重複の予定はありません。抽出された全 ${eventsData.length} 件をそのまま「Googleカレンダーへ一括登録」できます。`;
+      }
+
+      visibleEntries.forEach(({ item, index }) => {
         const dateError = checkDateError(item);
-        const isWarn = dateError || item.isDuplicate;
+        const days = getEventDurationDays(item);
+        const isLongTerm = isLongTermEvent(item);
         const badge = dateError
           ? '<span class="text-rose-600 font-bold">⚠️ 要確認</span>'
           : item.isDuplicate
             ? '<span class="text-amber-600 font-bold">⚠️ 重複</span>'
-            : '<span class="text-emerald-600">正常</span>';
-        const hint = dateError ? '日付・行事名を確認してください' : item.duplicateReason;
+            : isLongTerm
+              ? `<span class="text-sky-700 font-bold">📅 長期 (${days}日間)</span>`
+              : '<span class="text-slate-600 font-bold">📝 追加・編集</span>';
+        const hint = dateError
+          ? '日付・行事名を確認してください'
+          : item.isDuplicate
+            ? item.duplicateReason
+            : isLongTerm
+              ? `${item.startDate}〜${item.endDate}（${days}日間）の予定`
+              : '';
+        const rowStyle = dateError
+          ? 'bg-rose-50/70 border-l-4 border-rose-400'
+          : item.isDuplicate
+            ? 'bg-amber-50/80 border-l-4 border-amber-400'
+            : isLongTerm
+              ? 'bg-sky-50/60 border-l-4 border-sky-400'
+              : 'hover:bg-slate-50';
 
         const tr = document.createElement('tr');
-        tr.className = `border-b ${isWarn ? 'bg-amber-50/80 border-l-4 border-amber-400' : 'hover:bg-slate-50'}`;
+        tr.className = `border-b ${rowStyle}`;
         tr.innerHTML = `
           <td class="px-3 py-2 text-center">
             <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleRowSelect(${index}, this.checked)">
@@ -233,7 +274,7 @@
           <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="border border-slate-300 rounded px-2 py-1"></td>
           <td class="px-2 py-2">
             <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考" class="w-full border border-slate-300 rounded px-2 py-1 text-xs">
-            ${hint ? `<div class="text-xs text-amber-700 mt-1">${escapeHtml(hint)}</div>` : ''}
+            ${hint ? `<div class="text-xs text-slate-700 mt-1">${escapeHtml(hint)}</div>` : ''}
           </td>
         `;
         tbody.appendChild(tr);
@@ -242,12 +283,40 @@
       updateSelectionControls();
     }
 
+    function parseLocalYmd(ymd) {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+      if (!m) return null;
+      return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    }
+
+    function getEventDurationDays(item) {
+      const start = parseLocalYmd(item.startDate);
+      const end = parseLocalYmd(item.endDate);
+      if (!start || !end || end < start) return 1;
+      return Math.round((end - start) / 86400000) + 1;
+    }
+
+    function isLongTermEvent(item) {
+      return getEventDurationDays(item) >= 2;
+    }
+
+    function needsConfirmation(item) {
+      return checkDateError(item) || Boolean(item.isDuplicate) || isLongTermEvent(item) || Boolean(item.keepVisible);
+    }
+
+    function getVisibleEventEntries() {
+      return eventsData
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => needsConfirmation(item));
+    }
+
     function checkDateError(item) {
       return !item.title || !item.startDate || !item.endDate || new Date(item.startDate) > new Date(item.endDate);
     }
 
     function updateData(index, key, value) {
       eventsData[index][key] = value;
+      eventsData[index].keepVisible = true;
       if (key === 'title' || key === 'startDate' || key === 'endDate') {
         eventsData[index].isDuplicate = false;
         eventsData[index].duplicateReason = '';
@@ -262,34 +331,39 @@
 
     function toggleSelectAll(checked) {
       eventsData.forEach((item) => {
-        item.selected = checked;
+        if (needsConfirmation(item)) {
+          item.selected = checked;
+        }
       });
       renderTable();
     }
 
     function selectDuplicateRows() {
       eventsData.forEach((item) => {
-        item.selected = Boolean(item.isDuplicate);
+        if (needsConfirmation(item)) {
+          item.selected = Boolean(item.isDuplicate);
+        }
       });
       renderTable();
     }
 
     function deleteSelectedRows() {
-      if (!eventsData.some((item) => item.selected)) return;
-      eventsData = eventsData.filter((item) => !item.selected);
+      if (!eventsData.some((item) => needsConfirmation(item) && item.selected)) return;
+      eventsData = eventsData.filter((item) => !(needsConfirmation(item) && item.selected));
       renderTable();
     }
 
     function updateSelectionControls() {
-      const selectedCount = eventsData.filter((item) => item.selected).length;
+      const visibleEntries = getVisibleEventEntries();
+      const selectedCount = visibleEntries.filter(({ item }) => item.selected).length;
       document.getElementById('selectedCount').textContent = String(selectedCount);
       document.getElementById('deleteSelectedBtn').disabled = selectedCount === 0;
-      document.getElementById('selectAllCheckbox').checked = eventsData.length > 0 && selectedCount === eventsData.length;
+      document.getElementById('selectAllCheckbox').checked = visibleEntries.length > 0 && selectedCount === visibleEntries.length;
     }
 
     function addRow() {
       const today = new Date().toISOString().split('T')[0];
-      eventsData.push({ title: '', startDate: today, endDate: today, description: '', isDuplicate: false, duplicateReason: '', selected: false });
+      eventsData.push({ title: '', startDate: today, endDate: today, description: '', isDuplicate: false, duplicateReason: '', selected: false, keepVisible: true });
       renderTable();
     }
 
@@ -422,6 +496,10 @@
           if (!res) return showBanner('サーバーから応答がありませんでした。', 'error');
           const details = (res.errors || []).map((err) => `${err.title || 'エラー'}: ${err.reason}`);
           showBanner(res.message || '登録が完了しました。', !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success', details);
+          // 登録成功時は完了メッセージを残したまま最初の画面（ファイル選択状態）へ戻す
+          if (res.success) {
+            resetToInitialScreen();
+          }
         },
         () => setLoading(false)
       );
@@ -468,6 +546,14 @@
       return details;
     }
 
+    function resetToInitialScreen() {
+      eventsData = [];
+      document.getElementById('eventTableBody').innerHTML = '';
+      document.getElementById('resultSection').classList.add('hidden');
+      document.getElementById('fileInput').value = '';
+      updateSelectionControls();
+    }
+
     function setLoading(isLoading, text) {
       document.getElementById('analyzeBtn').disabled = isLoading;
       document.getElementById('loadingText').textContent = text || '処理中...';
@@ -503,6 +589,7 @@
       }
 
       const styles = {
+        info: 'bg-sky-50 border-sky-200 text-sky-700',
         error: 'bg-rose-50 border-rose-200 text-rose-700',
         warn: 'bg-amber-50 border-amber-200 text-amber-800',
         success: 'bg-emerald-50 border-emerald-200 text-emerald-700'

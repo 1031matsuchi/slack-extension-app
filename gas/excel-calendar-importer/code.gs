@@ -1,37 +1,45 @@
 /**
  * 年間行事予定インポーター（GAS Web アプリ）バックエンド
  *
- * 画面（aa.html）から受け取ったファイル（Base64）を Gemini API (gemini-3.8-flash) に直接渡し、
- * 整形された CSV テキストの生成・登録前重複チェック・Google カレンダーへの一括登録を行います。
+ * 【全体の処理フロー】
+ * 1. doGet()                : ブラウザアクセス時に画面（aa.html）を表示する
+ * 2. importCalendarEvents() : 画面から送信されたファイル（Base64）を Gemini API (gemini-3.8-flash) で解析し、
+ *                             重複チェック（checkOnly: true）または Google カレンダーへの一括登録（checkOnly: false）を行う
+ * 3. getAvailableCalendars(): 登録先カレンダー選択プルダウン用に、アクセス可能なカレンダー一覧を返す
  */
 
 /**
  * 使用する Gemini モデル名（要件定義書準拠）
+ * ※ モデル名を一箇所に定義しておくことで、将来のバージョンアップ時にここだけ変更すれば済みます
  */
 const GEMINI_MODEL = 'gemini-3.8-flash';
 
 /**
  * Web アプリの GET リクエストハンドラー
- * アクセス時に aa.html を画面として返却します。
+ * ユーザーが GAS のウェブアプリ URL にアクセスしたとき、Google 側から自動的に最初に呼ばれます。
  *
- * @returns {GoogleAppsScript.HTML.HtmlOutput} 画面 HTML
+ * @returns {GoogleAppsScript.HTML.HtmlOutput} ブラウザに表示する画面 HTML
  */
 function doGet() {
+  // 'aa' はプロジェクト内の aa.html を指します（拡張子 .html は省略して指定するのが GAS のルールです）
   return HtmlService.createHtmlOutputFromFile('aa')
     .setTitle('行事予定カレンダー自動登録')
+    // スマホやタブレットでも文字が小さくならないよう画面幅に合わせるメタタグを追加
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
 /**
  * 実行アカウントがアクセス可能な Google カレンダー一覧を返却する
- * 画面側（aa.html）の登録直前モーダル内プルダウン選択肢として使用する。
+ * 画面側（aa.html）の登録直前モーダル内プルダウンの選択肢を作るために使用します。
  *
  * @returns {{ success: boolean, message: string, calendars: Array<{ id: string, name: string, isPrimary: boolean }> }}
  */
 function getAvailableCalendars() {
   try {
+    // 自分のマイカレンダーと、共有されている校内カレンダーをすべて取得する
     const allCalendars = CalendarApp.getAllCalendars() || [];
     const calendars = allCalendars.map(function (cal) {
+      // isMyPrimaryCalendar() が true なら自分のメインカレンダー、false なら共有やサブカレンダー
       const isPrimary = typeof cal.isMyPrimaryCalendar === 'function' ? cal.isMyPrimaryCalendar() : false;
       return {
         id: cal.getId(),
@@ -40,11 +48,12 @@ function getAvailableCalendars() {
       };
     });
 
-    // 共有カレンダー（isPrimary: false）を先に、マイカレンダーを後ろに並べる
+    // 本システムは「校内共有カレンダー」への登録がメインのため、共有カレンダー（isPrimary: false）を先に並べる
     calendars.sort(function (a, b) {
       if (a.isPrimary !== b.isPrimary) {
         return a.isPrimary ? 1 : -1;
       }
+      // 同じグループ内は五十音・アルファベット順（日本語ロケール）でソート
       return a.name.localeCompare(b.name, 'ja');
     });
 
@@ -63,38 +72,46 @@ function getAvailableCalendars() {
 }
 
 /**
- * 年間行事予定の取り込み・重複チェック処理エントリポイント
- * 画面側（aa.html）の google.script.run から呼び出されます。
+ * 年間行事予定の解析・重複チェック・登録を行うメインエントリポイント
+ * 画面側（aa.html）の google.script.run.importCalendarEvents(payload) から呼び出されます。
  *
- * - checkOnly: true の場合はカレンダーへ登録せず、重複チェック結果のメッセージ・重複一覧・抽出予定を返却します。
- * - checkOnly: false（既定）の場合は登録前に重複チェックを行い、確認済みの予定を登録します。
+ * 【2段階の呼び出し方】
+ * - 1回目（解析時）: checkOnly: true, calendarId なし → Gemini で予定抽出＋ファイル内重複チェック
+ * - 2回目（モーダル確認時）: checkOnly: true, events あり, calendarId あり → AI を再呼び出しせずカレンダー重複チェック
+ * - 3回目（本登録時）: checkOnly: false, events あり, calendarId あり → Google カレンダーへ一括登録
  *
  * @param {Object} payload - 画面から送信される入力データ
- * @param {string} payload.passcode - 画面で入力された簡易パスコード
- * @param {string} payload.calendarId - 登録先 Google カレンダー ID
+ * @param {string} [payload.calendarId] - 登録先 Google カレンダー ID（checkOnly 時の初回解析では省略可）
  * @param {string} [payload.fileBase64] - アップロードされたファイル本体の Base64 文字列
  * @param {string} [payload.mimeType] - アップロードされたファイルの MIME タイプ
  * @param {string} [payload.fileName] - アップロードされたファイル名
  * @param {Array<Object>} [payload.events] - （再解析スキップ用）画面で確認・編集済みの予定配列
  * @param {string} [payload.csvText] - （再解析スキップ用）事前生成済みの CSV 文字列
- * @param {boolean} [payload.checkOnly=false] - true のとき登録前重複チェックのみ実施
- * @param {boolean} [payload.skipDuplicates=true] - true のとき重複予定をスキップして登録
- * @returns {Object} 処理結果サマリー（success, checkedOnly, hasDuplicates, message, csvText, extractedEvents, duplicates, summary, registeredEvents, errors）
+ * @param {boolean} [payload.checkOnly=false] - true のとき登録はせず重複チェックのみ実施
+ * @param {boolean} [payload.skipDuplicates=true] - true のとき重複予定をスキップして新規予定のみ登録
+ * @returns {Object} 画面側へ返す統一フォーマットの結果オブジェクト
  */
 function importCalendarEvents(payload) {
+  // 想定外のエラーが起きても画面側でメッセージ表示できるよう、処理全体を try...catch で囲む
   try {
-    // 1. リクエストデータ（payload）の基本チェック
+    // 1. リクエストデータ（payload）がオブジェクトとして届いているか確認
     if (!payload || typeof payload !== 'object') {
       return buildErrorResponse('リクエストデータが不正です。', ['payload is missing or invalid']);
     }
 
     const checkOnly = Boolean(payload.checkOnly);
+    // skipDuplicates が明示的に false でない限り、安全のため既定で「重複をスキップ」にする
     const skipDuplicates = payload.skipDuplicates !== false;
 
-    // 2. スクリプトプロパティから GEMINI_API_KEY を取得（※簡易パスコードは今後最初のモーダルで実装予定）
+    // 2. スクリプトプロパティから GEMINI_API_KEY を取得
+    // API キーをソースコードに直接書くと Git 等で漏洩するため、必ず GAS のスクリプトプロパティに保存して読み取る
+    // （※ 簡易パスコード認証は今後最初のモーダルとして実装予定）
     const props = PropertiesService.getScriptProperties();
     const providedEvents = Array.isArray(payload.events) && payload.events.length > 0 ? payload.events : null;
     const geminiApiKey = props.getProperty('GEMINI_API_KEY');
+    const resolvedModel = (props.getProperty('GEMINI_MODEL') || GEMINI_MODEL).trim();
+
+    // 新規ファイル解析（providedEvents がない場合）のみ API キーが必須
     if (!providedEvents && !geminiApiKey) {
       return buildErrorResponse(
         'スクリプトプロパティに GEMINI_API_KEY が設定されていません。',
@@ -102,12 +119,14 @@ function importCalendarEvents(payload) {
       );
     }
 
-    // 3. 入力データのチェック（checkOnly: true の場合は calendarId 未指定でも解析・ファイル内重複チェックを実行可）
+    // 3. 入力データのチェック
+    // checkOnly: true の初回解析時はまだカレンダーを選んでいないため、calendarId が空でも許可する
     const calendarId = typeof payload.calendarId === 'string' ? payload.calendarId.trim() : '';
     if (!checkOnly && !calendarId) {
       return buildErrorResponse('登録先 Google カレンダーを選択してください。', ['calendarId is required']);
     }
 
+    // Data URL 形式（"data:...;base64,XXXX"）が来た場合でも純粋な Base64 部分だけを取り出す
     const cleanBase64 = extractPureBase64(payload.fileBase64);
     if (!providedEvents && !cleanBase64) {
       return buildErrorResponse(
@@ -119,7 +138,7 @@ function importCalendarEvents(payload) {
     const fileName = typeof payload.fileName === 'string' ? payload.fileName.trim() : '';
     const resolvedMimeType = resolveMimeType(payload.mimeType, fileName);
 
-    // 4. Google カレンダーの取得とアクセス権限の確認（calendarId 指定時のみ）
+    // 4. Google カレンダーの取得とアクセス権限の確認（calendarId が指定されている場合のみ）
     let calendar = null;
     if (calendarId) {
       try {
@@ -128,6 +147,7 @@ function importCalendarEvents(payload) {
         return buildErrorResponse('カレンダー取得中にエラーが発生しました: ' + calErr.message, [calErr.message]);
       }
 
+      // ID のスペルミスや編集権限不足のときは null が返るため、分かりやすいメッセージで止める
       if (!calendar) {
         return buildErrorResponse(
           '指定されたカレンダーが見つかりません。カレンダー ID と共有権限を確認してください。',
@@ -136,7 +156,8 @@ function importCalendarEvents(payload) {
       }
     }
 
-    // 5. Gemini API（または画面で確認・編集済みの予定配列）から予定と CSV を取得
+    // 5. 予定データの取得
+    // すでに画面で確認・編集済みの events が渡された場合は Gemini API を再実行せずそのまま使う（高速＆API節約）
     const extracted = providedEvents
       ? {
           csvText:
@@ -148,7 +169,8 @@ function importCalendarEvents(payload) {
       : extractEventsWithGemini(
           {
             fileBase64: cleanBase64,
-            mimeType: resolvedMimeType
+            mimeType: resolvedMimeType,
+            modelName: resolvedModel
           },
           geminiApiKey
         );
@@ -156,20 +178,21 @@ function importCalendarEvents(payload) {
     const rawEvents = extracted.events;
     const csvText = extracted.csvText;
 
-    // 6. 登録前バリデーションと既存カレンダーとの重複チェック
+    // 6. 登録前バリデーション（日付・タイトル形式）と既存カレンダー・ファイル内の重複チェック
     const checkResult = checkDuplicatesAgainstCalendar(calendar, rawEvents);
     const duplicates = checkResult.duplicates;
     const validEvents = checkResult.validEvents;
     const invalidErrors = checkResult.invalidErrors;
 
-    // 重複行の判定を素早く引けるようマップを作成し、抽出結果へ重複情報（note）を付与する
+    // 各予定に「重複しているか」のフラグを素早く付けられるよう、検索用マップを作る
     const dupMap = {};
     for (let d = 0; d < duplicates.length; d++) {
       const dup = duplicates[d];
       dupMap[dup.startDate + '||' + normalizeEventTitle(dup.title)] = dup;
     }
 
-    // GAS の google.script.run 戻り値に Date オブジェクトを含めると通信エラーになるため、文字列のみで返却する
+    // 【重要】GAS の google.script.run は、戻り値の中に Date オブジェクトが含まれると通信エラーで null になる仕様があります
+    // そのため、画面側へ返す配列では日付を必ず文字列（"YYYY-MM-DD"）に変換してから返します
     const serializableEvents = validEvents.map(function (item) {
       const matchedDup = dupMap[item.startYmd + '||' + item.normTitle];
       return {
@@ -183,7 +206,7 @@ function importCalendarEvents(payload) {
       };
     });
 
-    // 重複チェックのみモードの場合はカレンダーへ登録せずに結果を返す
+    // 重複チェックのみモード（checkOnly: true）の場合は、カレンダーへ書き込まずチェック結果だけを返す
     if (checkOnly) {
       const checkMessage = buildDuplicateCheckMessage(
         duplicates,
@@ -216,22 +239,26 @@ function importCalendarEvents(payload) {
       };
     }
 
-    // 7. 登録実行（skipDuplicates が true なら重複をスキップして新規予定のみ登録）
+    // 7. Google カレンダーへの一括登録実行
+    // skipDuplicates が true なら重複を除いた uniqueEvents のみ登録し、false なら重複も含めてすべて登録する
     const eventsToRegister = skipDuplicates ? checkResult.uniqueEvents : validEvents;
     const skippedCount = skipDuplicates ? duplicates.length : 0;
 
     const registeredEvents = [];
     const errors = invalidErrors.slice();
 
+    // 1件の登録失敗で他の予定の登録まで止まらないよう、1件ごとに try...catch で隔離する
     for (let i = 0; i < eventsToRegister.length; i++) {
       const item = eventsToRegister[i];
       try {
         const options = item.description ? { description: item.description } : {};
         if (item.endObj && item.endObj.getTime() > item.startObj.getTime()) {
-          // 複数日の終日予定は、終了日が排他仕様のため +1日 した Date を渡す
+          // 【重要】GAS の createAllDayEvent(title, start, end) は「終了日を含まない（排他仕様）」ため、
+          // 例えば 5/1〜5/2 の2日間を登録するには終了日として 5/3（+1日）の Date を渡す必要があります
           const endExclusive = new Date(item.endObj.getFullYear(), item.endObj.getMonth(), item.endObj.getDate() + 1);
           calendar.createAllDayEvent(item.title, item.startObj, endExclusive, options);
         } else {
+          // 単日の終日予定
           calendar.createAllDayEvent(item.title, item.startObj, options);
         }
 
@@ -278,16 +305,16 @@ function importCalendarEvents(payload) {
       errors: errors
     };
   } catch (error) {
-    // 想定外のシステム例外を捕捉し、画面側へ安全にエラー内容を返す
+    // 予期せぬエラーを捕捉し、画面側で赤色バナーとして安全に表示できるようにする
     return buildErrorResponse('システムエラーが発生しました: ' + error.message, [error.stack || error.message]);
   }
 }
 
 /**
  * 登録前に、対象 Google カレンダーの既存予定および入力データ内の重複をチェックする
- * API コール回数を抑えるため、対象期間の既存予定をループ外で 1 回だけ一括取得して照合します。
+ * API コール回数を抑えて高速化するため、対象期間の既存予定をループ外で 1 回だけ一括取得して照合します。
  *
- * @param {GoogleAppsScript.Calendar.Calendar} calendar - 対象の Google カレンダー
+ * @param {GoogleAppsScript.Calendar.Calendar | null} calendar - 対象の Google カレンダー（未選択時は null）
  * @param {Array<Object>} rawEvents - 抽出された予定リスト
  * @returns {{ validEvents: Array<Object>, uniqueEvents: Array<Object>, duplicates: Array<Object>, invalidErrors: Array<Object> }}
  */
@@ -295,9 +322,11 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
   const validEvents = [];
   const invalidErrors = [];
 
+  // 既存予定を一括取得する範囲（最も早い開始日〜最も遅い終了日）を計算するための変数
   let minStart = null;
   let maxEnd = null;
 
+  // ステップ1: 各予定のタイトルと日付形式をチェックし、有効な予定と不備のある予定を振り分ける
   for (let i = 0; i < rawEvents.length; i++) {
     const ev = rawEvents[i];
     const title = ev && typeof ev.title === 'string' ? ev.title.trim() : '';
@@ -312,6 +341,7 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
       continue;
     }
 
+    // 終了日が未指定または開始日より前の場合は、開始日と同じ日（単日予定）として扱う
     const parsedEnd = ev.endDate
       ? ev.endDate instanceof Date
         ? ev.endDate
@@ -340,9 +370,10 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
     });
   }
 
-  // 既存カレンダー上の予定を (日付||正規化タイトル) のマップへ格納（calendar 指定時のみ）
+  // ステップ2: カレンダーが選択されている場合、対象期間の既存予定を1回で取得し「日付||タイトル」の検索マップを作る
   const existingKeys = {};
   if (calendar && minStart && maxEnd && typeof calendar.getEvents === 'function') {
+    // getEvents(start, end) の終了日時もその日の 00:00 未満になるため、最終日の翌日 00:00 を指定して取り漏れを防ぐ
     const maxEndExclusive = new Date(maxEnd.getFullYear(), maxEnd.getMonth(), maxEnd.getDate() + 1);
     const existingEvents = calendar.getEvents(minStart, maxEndExclusive) || [];
 
@@ -367,7 +398,7 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
       const dayCursor = new Date(evStart.getFullYear(), evStart.getMonth(), evStart.getDate());
       const endLimit = evEnd ? evEnd.getTime() : dayCursor.getTime() + 1;
 
-      // 複数日予定の各日を登録（無限ループ防止のため最大 366 日で上限）
+      // 複数日にまたがる既存予定も各日すべてを検索キーに登録する（無限ループ防止のため最大 366 日で打ち切り）
       for (let d = 0; d < 366; d++) {
         const ymd = formatYmd(dayCursor);
         existingKeys[ymd + '||' + normCalTitle] = true;
@@ -379,7 +410,7 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
     }
   }
 
-  // 新規予定リストを先頭から確認し、既存カレンダー重複および同一入力内の重複を検出
+  // ステップ3: 新規予定リストを先頭から確認し、「カレンダー上の既存予定との重複」および「同じファイル内の重複」を検出する
   const uniqueEvents = [];
   const duplicates = [];
   const seenInputKeys = {};
@@ -413,6 +444,7 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
             : `アップロードデータ内に同じ予定「${item.title}」(${item.startYmd}) が重複しています`
       });
     } else {
+      // 重複がなかった予定は「見た済み」に登録し、新規登録候補配列へ追加する
       for (let s = 0; s < spanDays.length; s++) {
         seenInputKeys[spanDays[s] + '||' + item.normTitle] = true;
       }
@@ -429,12 +461,13 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
 }
 
 /**
- * 重複チェック結果のわかりやすい通知メッセージを組み立てる
+ * 重複チェック結果の分かりやすい通知メッセージを組み立てる
  *
  * @param {Array<Object>} duplicates - 検出された重複リスト
  * @param {number} targetCount - 新規登録対象（または登録完了）件数
  * @param {boolean} checkedOnly - チェックのみ実行か
  * @param {boolean} [skipped=true] - 重複をスキップしたか
+ * @param {boolean} [hasCalendar=true] - カレンダーが選択済みか
  * @returns {string} 画面表示用メッセージ
  */
 function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skipped, hasCalendar) {
@@ -445,6 +478,7 @@ function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skippe
       : `✅ 重複チェック完了: 選択したカレンダーに重複する予定はありませんでした（全 ${targetCount} 件を登録できます）。`;
   }
 
+  // メッセージが長くなりすぎないよう、先頭3件の名前を挙げて残りは「ほか N 件」とまとめる
   const previewItems = duplicates.slice(0, 3).map(function (d) {
     return `[${d.startDate}] ${d.title}`;
   });
@@ -461,7 +495,8 @@ function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skippe
 }
 
 /**
- * タイトルの表記揺れ（全角半角スペースや大文字小文字）を吸収して比較用に正規化する
+ * タイトルの表記揺れ（全角半角スペースや英字の大文字小文字）を吸収して比較用に正規化する
+ * 例: "PTA　総会 " と "pta 総会" を同じ予定として判定できるようにする
  *
  * @param {string} title - 予定タイトル
  * @returns {string} 正規化後のタイトル
@@ -475,7 +510,7 @@ function normalizeEventTitle(title) {
 }
 
 /**
- * 開始日から終了日までの YYYY-MM-DD 配列を列挙する（上限 366 日）
+ * 開始日から終了日までの YYYY-MM-DD 配列を列挙する（安全のため上限 366 日）
  *
  * @param {Date} startObj - 開始日
  * @param {Date} endObj - 終了日
@@ -496,7 +531,7 @@ function enumerateSpanYmd(startObj, endObj) {
 }
 
 /**
- * Date オブジェクトを Asia/Tokyo 基準の YYYY-MM-DD 文字列に整形する
+ * Date オブジェクトを日本時間（Asia/Tokyo）基準の "YYYY-MM-DD" 文字列に整形する
  *
  * @param {Date} dateObj - 対象の日付
  * @returns {string} YYYY-MM-DD 形式の文字列
@@ -507,7 +542,7 @@ function formatYmd(dateObj) {
 
 /**
  * Gemini API (gemini-3.8-flash / v1beta) を呼び出し、
- * アップロードされたファイルを解析して「整形済み CSV 文字列」と「予定配列」の両方を抽出する
+ * ファイルを解析して「予定配列」を抽出し、あわせて CSV 文字列を生成する
  *
  * @param {Object} inputData - 入力ファイルデータ
  * @param {string} inputData.fileBase64 - Base64 エンコード済みファイル本体
@@ -516,42 +551,43 @@ function formatYmd(dateObj) {
  * @returns {{ csvText: string, events: Array<Object> }} CSV 文字列と予定配列
  */
 function extractEventsWithGemini(inputData, apiKey) {
+  const modelName = inputData.modelName || GEMINI_MODEL;
+  // Gemini REST API v1beta の generateContent エンドポイント
   const url =
     'https://generativelanguage.googleapis.com/v1beta/models/' +
-    GEMINI_MODEL +
+    modelName +
     ':generateContent';
 
   const currentYear = new Date().getFullYear();
   const prompt = [
     'あなたは学校の年間行事予定ファイルを解析するアシスタントです。',
-    '添付されたファイル（Excel/CSV/PDF/画像等）の内容を正確に読み取り、Googleカレンダー登録用の予定データと、整理されたCSV文字列の両方を生成してください。',
+    '添付されたファイル（Excel/CSV/PDF/画像等）の内容を正確に読み取り、Googleカレンダー登録用の予定データ配列を抽出してください。',
     '',
     '【ルール】',
-    '- 年が省略されている場合（例: "4/8"）は、原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
-    '- タイトルが空の行や、単なる見出し行（「月」「行事」など）は除外すること。',
-    '- 元のファイルを綺麗に正規化した UTF-8 CSV 文字列を csvText に出力すること（1行目はヘッダー: 開始日,終了日,行事名,終日フラグ,備考）。',
-    '- CSV セル内にカンマや改行が含まれる場合はダブルクォーテーションで囲むこと。',
-    '- 必ず以下の JSON オブジェクト形式のみを出力すること。',
+    '- ファイル内の全シート・全月（4月〜翌年3月）・全行および全列を確認し、先頭の数件や10件程度で打ち切ったり要約・省略したりせず、具体的な日付が付いているすべての行事を1件ずつ漏らさず抽出すること。',
+    '- 【重要】表の一番下の欄（各月の最終日・31日行より下にある、具体的な日付セルと紐づいていない「・〇〇」のような箇条書きメモ・月内補足・欄外備考行）はカレンダー登録対象外のため絶対に抽出しないこと。',
+    '- 日付列に年が明記されている場合（例: "2028-04-01"）はその年をそのまま使用し、年が省略されている場合（例: "4/8"）のみ原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
+    '- 複数日にわたる長期の予定（例: "(～7/21)"、夏休み・冬休み・春休み・定期考査・実習・研修など）は、開始日（startDate）から終了日（endDate）までの期間として正確に抽出すること。',
+    '- 1つのセル内に改行や「・」区切りで複数行事が書かれている場合は個別の予定に分け、タイトルが空のセルや見出し行（「年間行事予定」「月」「行事」など）は除外すること。',
+    '- 必ず以下の JSON 配列形式のみを出力すること。',
     '',
     '【出力JSON形式】',
-    '{',
-    '  "csvText": "開始日,終了日,行事名,終日フラグ,備考\\n2026-04-08,2026-04-08,始業式,true,全学年",',
-    '  "events": [',
-    '    {',
-    '      "title": "行事名（文字列）",',
-    '      "startDate": "YYYY-MM-DD",',
-    '      "endDate": "YYYY-MM-DD",',
-    '      "isAllDay": true,',
-    '      "description": "対象学年や備考など（なければ空文字）"',
-    '    }',
-    '  ]',
-    '}'
+    '[',
+    '  {',
+    '    "title": "行事名（文字列）",',
+    '    "startDate": "YYYY-MM-DD",',
+    '    "endDate": "YYYY-MM-DD",',
+    '    "isAllDay": true,',
+    '    "description": "対象学年や備考など（なければ空文字）"',
+    '  }',
+    ']'
   ].join('\n');
 
   const requestBody = {
     contents: [
       {
         parts: [
+          // ブラウザ側で文字化けしやすい Excel パースを行わず、ファイルのバイナリを inlineData として直接渡す
           {
             inlineData: {
               mimeType: inputData.mimeType,
@@ -562,64 +598,192 @@ function extractEventsWithGemini(inputData, apiKey) {
         ]
       }
     ],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      thinkingConfig: {
-        thinkingLevel: 'minimal'
-      }
-    }
+    generationConfig: Object.assign(
+      {
+        // AI の挨拶文などを防ぎ、プログラムで確実に読める JSON だけを返させる設定
+        responseMimeType: 'application/json',
+        // スキーマ（配列と各プロパティの型）を強制し、カンマ抜けや引用符崩れによる JSON パースエラーを防ぐ
+        responseSchema: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              title: { type: 'STRING' },
+              startDate: { type: 'STRING' },
+              endDate: { type: 'STRING' },
+              isAllDay: { type: 'BOOLEAN' },
+              description: { type: 'STRING' }
+            },
+            required: ['title', 'startDate', 'endDate']
+          }
+        }
+      },
+      modelName.indexOf('3.8') !== -1
+        ? {
+            thinkingConfig: {
+              // gemini-3.8-flash は minimal 非対応（low / medium / high のみ対応）のため最も軽量な low を指定
+              thinkingLevel: 'low'
+            }
+          }
+        : {}
+    )
   };
 
-  const response = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'x-goog-api-key': apiKey },
-    payload: JSON.stringify(requestBody),
-    muteHttpExceptions: true
-  });
+  // JSON の形式崩れが起きた場合も 1 回だけ自動で再解析できるよう、最大 2 回まで試行する
+  const maxJsonAttempts = 2;
+  let result = null;
+  for (let jsonAttempt = 0; jsonAttempt < maxJsonAttempts; jsonAttempt++) {
+    // HTTP 503 などの一時混雑に対応したリトライ付きでリクエスト送信
+    const responseText = fetchGeminiWithRetry(url, {
+      method: 'post',
+      contentType: 'application/json',
+      // API キーを URL ではなくヘッダーで送ることで、ログ等へのキー露出を防ぐ
+      headers: { 'x-goog-api-key': apiKey },
+      payload: JSON.stringify(requestBody),
+      muteHttpExceptions: true
+    });
 
-  const statusCode = response.getResponseCode();
-  const responseText = response.getContentText('UTF-8');
-  if (statusCode < 200 || statusCode >= 300) {
-    throw new Error('Gemini API エラー (HTTP ' + statusCode + '): ' + responseText);
+    // Gemini API のレスポンス JSON から生成テキスト部分を取り出す
+    const parsedApiRes = JSON.parse(responseText);
+    const candidate = parsedApiRes && parsedApiRes.candidates && parsedApiRes.candidates[0];
+    const finishReason = candidate && candidate.finishReason;
+    const aiText =
+      candidate &&
+      candidate.content &&
+      candidate.content.parts &&
+      candidate.content.parts[0] &&
+      candidate.content.parts[0].text;
+
+    if (!aiText) {
+      throw new Error('Gemini API から有効なテキストが返却されませんでした。');
+    }
+
+    // 出力上限で途中切れしている場合は再試行しても同じ結果になりやすいため、原因が分かるメッセージで案内する
+    if (finishReason === 'MAX_TOKENS') {
+      throw new Error(
+        'AI の出力が長すぎて途中で途切れました。ファイルを分割する（例: 学期ごと）か空白行を減らして再度お試しください。'
+      );
+    }
+
+    try {
+      result = parseGeminiJsonPayload(aiText);
+      break;
+    } catch (parseErr) {
+      if (jsonAttempt + 1 < maxJsonAttempts) {
+        if (typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+          Utilities.sleep(1000);
+        }
+        continue;
+      }
+      throw new Error(
+        'AI の解析結果（JSON形式）の読み取りに失敗しました。もう一度「解析を実行」をお試しください。（詳細: ' +
+          parseErr.message +
+          '）'
+      );
+    }
   }
 
-  const parsedApiRes = JSON.parse(responseText);
-  const aiText =
-    parsedApiRes &&
-    parsedApiRes.candidates &&
-    parsedApiRes.candidates[0] &&
-    parsedApiRes.candidates[0].content &&
-    parsedApiRes.candidates[0].content.parts &&
-    parsedApiRes.candidates[0].content.parts[0] &&
-    parsedApiRes.candidates[0].content.parts[0].text;
-
-  if (!aiText) {
-    throw new Error('Gemini API から有効なテキストが返却されませんでした。');
-  }
-
-  const result = JSON.parse(aiText);
-
-  // 配列のみ返された場合のフォールバック対応
-  if (Array.isArray(result)) {
-    return {
-      csvText: buildCsvFromEvents(result),
-      events: result
-    };
-  }
-
-  if (!result || !Array.isArray(result.events)) {
+  // 標準の JSON 配列が返ってきた場合は、サーバー内で CSV 文字列も組み立てて返す
+  const rawList = Array.isArray(result) ? result : result && Array.isArray(result.events) ? result.events : null;
+  if (!rawList) {
     throw new Error('Gemini API の応答に events 配列が含まれていません。');
   }
 
+  // AI がプロンプトの除外指示をすり抜けて表最下部の「・〇〇」メモ欄を拾った場合に備え、後処理でも安全に除外する
+  const filteredEvents = filterExcludedBottomMemoEvents(rawList);
+
   return {
-    csvText: typeof result.csvText === 'string' && result.csvText ? result.csvText : buildCsvFromEvents(result.events),
-    events: result.events
+    csvText:
+      !Array.isArray(result) && typeof result.csvText === 'string' && result.csvText
+        ? result.csvText
+        : buildCsvFromEvents(filteredEvents),
+    events: filteredEvents
   };
 }
 
 /**
+ * 表最下部の欄外メモ（「・」や「※」から始まる日付未定の箇条書き行）が
+ * AI の抽出結果に紛れ込んだ場合に取り除く補助フィルタ
+ *
+ * @param {Array<Object>} events - AI が抽出した予定配列
+ * @returns {Array<Object>} 欄外メモを除外した予定配列
+ */
+function filterExcludedBottomMemoEvents(events) {
+  return (events || []).filter(function (ev) {
+    if (!ev || typeof ev.title !== 'string') return false;
+    const trimmedTitle = ev.title.trim();
+    if (!trimmedTitle) return false;
+    // 日付と紐づくセル内の行事は先頭に「・」が付かないため、先頭箇条書き記号は欄外メモとみなして除外する
+    return !/^[・•※]/.test(trimmedTitle);
+  });
+}
+
+/**
+ * Gemini API が返却したテキストから JSON データを安全にパースする
+ * 万が一 ```json ... ``` のコードブロック記号が含まれていた場合も取り除いてから JSON.parse します。
+ *
+ * @param {string} rawText - Gemini API の応答テキスト
+ * @returns {Object | Array<Object>} パース後の JSON オブジェクトまたは配列
+ */
+function parseGeminiJsonPayload(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+/**
+ * Gemini API へリクエストを送信し、一時的な高負荷（HTTP 429 / 500 / 502 / 503 / 504）の場合は
+ * 待機時間（指数バックオフ）を挟んで自動リトライを行う
+ *
+ * @param {string} url - API エンドポイント URL
+ * @param {Object} fetchOptions - UrlFetchApp.fetch のオプション
+ * @param {number} [maxRetries=2] - 初回失敗後の最大リトライ回数（計3回試行）
+ * @returns {string} 成功時のレスポンス本文（UTF-8）
+ */
+function fetchGeminiWithRetry(url, fetchOptions, maxRetries) {
+  const retryLimit = typeof maxRetries === 'number' ? maxRetries : 2;
+  // 一時的なサーバー混雑やレート制限など、時間を空ければ成功する可能性がある HTTP ステータスコード一覧
+  const retryableCodes = { 429: true, 500: true, 502: true, 503: true, 504: true };
+
+  for (let attempt = 0; attempt <= retryLimit; attempt++) {
+    const response = UrlFetchApp.fetch(url, fetchOptions);
+    const statusCode = response.getResponseCode();
+    const responseText = response.getContentText('UTF-8');
+
+    // HTTP 2xx なら成功としてレスポンス本文を返す
+    if (statusCode >= 200 && statusCode < 300) {
+      return responseText;
+    }
+
+    // リトライ対象エラーかつ試行回数が残っていれば、待機して再実行する
+    const canRetry = retryableCodes[statusCode] && attempt < retryLimit;
+    if (canRetry) {
+      // 指数バックオフ：1回目リトライ前は 2秒（2000ms）、2回目リトライ前は 4秒（4000ms）待つ
+      const waitMs = 2000 * Math.pow(2, attempt);
+      if (typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+        Utilities.sleep(waitMs);
+      }
+      continue;
+    }
+
+    // リトライをすべて使い切っても混雑していた場合は、利用者向けの分かりやすい日本語メッセージを出す
+    if (retryableCodes[statusCode]) {
+      throw new Error(
+        `現在 AI サーバー（Gemini）が混雑しています（HTTP ${statusCode}）。少し時間を空けてから再度「解析を実行」をお試しください。`
+      );
+    }
+
+    // 400（設定ミス）や 401/403（API キー不正）など、リトライしても直らないエラーは即座に失敗させる
+    throw new Error('Gemini API エラー (HTTP ' + statusCode + '): ' + responseText);
+  }
+}
+
+/**
  * Data URL（"data:...;base64,XXXX"）から純粋な Base64 部分だけを抽出する
+ * FileReader.readAsDataURL で読み込むと先頭に "data:...;base64," が付くため、API に送る前に取り除きます。
  *
  * @param {string} rawBase64 - 画面から受け取った Base64 または Data URL 文字列
  * @returns {string} 純粋な Base64 文字列（無効時は空文字）
@@ -637,7 +801,7 @@ function extractPureBase64(rawBase64) {
 
 /**
  * ファイル名やブラウザ判定値から Gemini API 用の正確な MIME タイプを決定する
- * ブラウザ環境によって .xlsx 等の file.type が空や application/octet-stream になるのを防ぐ
+ * Windows などの環境によっては .xlsx の file.type が空や application/octet-stream になるため、拡張子から補完します。
  *
  * @param {string} mimeType - クライアントから送信された MIME タイプ
  * @param {string} fileName - 元のファイル名
@@ -680,6 +844,7 @@ function resolveMimeType(mimeType, fileName) {
 
 /**
  * 予定オブジェクト配列から CSV 文字列を生成する
+ * カンマや改行を含むセルはダブルクォーテーションで囲み、CSV 形式が崩れないようにします。
  *
  * @param {Array<Object>} events - 予定配列
  * @returns {string} CSV 文字列
@@ -701,7 +866,10 @@ function buildCsvFromEvents(events) {
 }
 
 /**
- * "YYYY-MM-DD" 文字列を JST ローカルの Date オブジェクトに変換する
+ * "YYYY-MM-DD" 文字列を日本時間の Date オブジェクトに変換する
+ *
+ * 【注意点】new Date("2026-04-08") と直接書くと世界標準時（UTC）の 0:00 として解釈され、
+ * 時差により前日・翌日へズレることがあるため、必ず年・月・日に分解して new Date(y, m - 1, d) で生成します。
  *
  * @param {string} dateStr - "YYYY-MM-DD" 形式の文字列
  * @returns {Date | null} 変換された Date、不正な形式なら null
@@ -710,11 +878,13 @@ function parseYmdDate(dateStr) {
   if (typeof dateStr !== 'string') return null;
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
   if (!match) return null;
+  // JavaScript の月は 0 始まり（0 = 1月, 3 = 4月）のため、数値から 1 を引く
   return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
 }
 
 /**
  * 共通のエラーレスポンスオブジェクトを生成するヘルパー関数
+ * どのエラーパターンでも画面側（aa.html）が同じ形式で安全に受け取れるように形を統一します。
  *
  * @param {string} message - 画面に表示するエラーメッセージ
  * @param {Array<string>} reasons - エラー詳細理由の配列

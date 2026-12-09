@@ -29,6 +29,7 @@ const FETCH_WORKER_CODE = [
   "      method: (opts.method || 'GET').toUpperCase(),",
   '      headers: opts.headers || {},',
   '      body: opts.payload,',
+  '      signal: AbortSignal.timeout(90000),',
   '    });',
   '    const text = await res.text();',
   '    process.stdout.write(JSON.stringify({ status: res.status, text }));',
@@ -56,12 +57,16 @@ const INJECTED_GAS_CLIENT_SCRIPT = `<script>
         }
         return function () {
           const args = Array.prototype.slice.call(arguments);
+          const controller = new AbortController();
+          const timerId = setTimeout(function () { controller.abort(); }, 150000);
           fetch('/api/gas', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fnName: String(prop), args: args })
+            body: JSON.stringify({ fnName: String(prop), args: args }),
+            signal: controller.signal
           })
             .then(function (r) {
+              clearTimeout(timerId);
               return r.json().then(function (body) {
                 if (!r.ok || body.error) {
                   throw new Error(body.error || ('HTTP ' + r.status));
@@ -73,8 +78,12 @@ const INJECTED_GAS_CLIENT_SCRIPT = `<script>
               if (typeof onSuccess === 'function') onSuccess(result);
             })
             .catch(function (err) {
-              if (typeof onFailure === 'function') onFailure(err);
-              else console.error('GAS Local Error:', err);
+              clearTimeout(timerId);
+              const msg = err && err.name === 'AbortError'
+                ? new Error('処理がタイムアウトしました（150秒）。ターミナルのログを確認してください。')
+                : err;
+              if (typeof onFailure === 'function') onFailure(msg);
+              else console.error('GAS Local Error:', msg);
             });
         };
       }
@@ -149,6 +158,18 @@ const createInMemoryCalendarStore = () => {
 };
 
 /**
+ * Node.js 上で GAS の Utilities.sleep(ms) を再現するための同期スリープ
+ *
+ * @param {number} ms - 待機時間（ミリ秒）
+ */
+const sleepSync = (ms) => {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  }
+};
+
+/**
  * Date オブジェクトを Asia/Tokyo 基準の YYYY-MM-DD 文字列へ変換する
  *
  * @param {Date} dateObj - 対象の日付
@@ -188,19 +209,36 @@ const executeGasFunction = (fnName, args, calendarStore, env) => {
     CalendarApp: calendarStore,
     Utilities: {
       formatDate: (dateObj) => formatYmdJst(dateObj),
+      sleep: (ms) => {
+        console.log(`[GAS Local] リトライ待機中: ${ms}ms`);
+        sleepSync(ms);
+      },
     },
     UrlFetchApp: {
       fetch: (url, opts) => {
-        const stdout = execFileSync(process.execPath, ['-e', FETCH_WORKER_CODE], {
-          input: JSON.stringify({ url, opts }),
-          encoding: 'utf8',
-          maxBuffer: 10 * 1024 * 1024,
-        });
-        const parsed = JSON.parse(stdout);
-        return {
-          getResponseCode: () => parsed.status,
-          getContentText: () => parsed.text,
-        };
+        console.log(`[GAS Local] 外部 API 呼び出し中: ${url}`);
+        try {
+          const stdout = execFileSync(process.execPath, ['-e', FETCH_WORKER_CODE], {
+            input: JSON.stringify({ url, opts }),
+            encoding: 'utf8',
+            maxBuffer: 10 * 1024 * 1024,
+            timeout: 95000,
+          });
+          const parsed = JSON.parse(stdout);
+          console.log(`[GAS Local] 外部 API 応答受信: HTTP ${parsed.status}`);
+          return {
+            getResponseCode: () => parsed.status,
+            getContentText: () => parsed.text,
+          };
+        } catch (err) {
+          const detail = String(err.stderr || err.message || err);
+          if (err.code === 'ETIMEDOUT' || detail.toLowerCase().includes('timeout')) {
+            throw new Error(
+              'Gemini API からの応答がタイムアウトしました（90秒）。ファイル内の空白行を減らすか、少し待ってから再実行してください。',
+            );
+          }
+          throw new Error(`外部 API 通信に失敗しました: ${detail}`);
+        }
       },
     },
     Array,
@@ -262,6 +300,12 @@ export const createGasLocalServer = (options = {}) => {
   return http.createServer(async (req, res) => {
     const reqPath = new URL(req.url || '/', 'http://localhost').pathname;
 
+    if (req.method === 'GET' && reqPath === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     if (req.method === 'GET' && reqPath === '/') {
       try {
         const html = readFileSync(path.join(gasDir, 'aa.html'), 'utf8');
@@ -278,10 +322,13 @@ export const createGasLocalServer = (options = {}) => {
     }
 
     if (req.method === 'POST' && reqPath === '/api/gas') {
+      const startedAt = Date.now();
       try {
         const rawBody = await readRequestBody(req);
         const body = JSON.parse(rawBody || '{}');
+        console.log(`[GAS Local] 実行開始: ${body.fnName}`);
         const result = executeGasFunction(body.fnName, body.args, calendarStore, env);
+        console.log(`[GAS Local] 実行完了: ${body.fnName} (${Date.now() - startedAt}ms)`);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ result }));
       } catch (err) {
@@ -303,6 +350,14 @@ if (isDirectExecution) {
   config();
   const port = Number(process.env.GAS_LOCAL_PORT) || DEFAULT_PORT;
   const server = createGasLocalServer();
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`ポート ${port} はすでに使用中です。起動済みのサーバーを停止するか、別ポートを指定してください。`);
+    } else {
+      console.error('サーバー起動エラー:', err.message);
+    }
+    process.exit(1);
+  });
   server.listen(port, () => {
     console.log(`GAS ローカル確認サーバーを起動しました: http://localhost:${port}`);
     console.log('※ 停止するには Ctrl + C を押してください。');
