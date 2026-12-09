@@ -764,8 +764,10 @@ describe('slack-setup-ui', () => {
     assert(serialized.includes(ACTION_SHIFT_SCHEDULE_DATE_NEXT));
     assert(serialized.includes('[追加対象] [リマインド対象]'));
     assert(serialized.includes('_対象外_'));
-    assert(serialized.includes('【終日】 テスト終日 [全体行事]'));
-    assert(serialized.includes('15:00〜16:00 職員会議 [配信専用] （場所: 会議室）'));
+    assert(serialized.includes('【終日】 テスト終日'));
+    assert(serialized.includes('15:00〜16:00 職員会議 （場所: 会議室）'));
+    assert(!serialized.includes('テスト終日 [全体行事]'));
+    assert(!serialized.includes('職員会議 [配信専用]'));
   });
 
   it('should build reminder-channel-only modal and save channel on submit', async () => {

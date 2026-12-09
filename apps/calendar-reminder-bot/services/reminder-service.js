@@ -133,7 +133,7 @@ export function shouldSendReminder(events, isWeekend) {
 
 /**
  * 予定一覧をSlack投稿用テキストへ整形する
- * 終日予定 → 時間指定予定（開始時刻昇順）にソートし、時刻・タイトル・取得元カレンダー名・場所を表示する
+ * 終日予定 → 時間指定予定（開始時刻昇順）にソートし、時刻・タイトル・場所を表示する
  *
  * @param {Array<object>} events - Google Calendar イベント配列
  * @param {object | Date | string} [optionsOrDate={}] - 整形オプション（{ targetDateStr(YYYY-MM-DD), isTomorrow(翌日分の予定を通知するかのbool) }）または Date/日付文字列
@@ -171,10 +171,9 @@ export function formatReminderMessage(events, optionsOrDate = {}) {
       ? '【終日】'
       : `${formatJstTime(event?.start?.dateTime)}${event?.end?.dateTime ? `〜${formatJstTime(event.end.dateTime)}` : ''}`;
     const title = event?.summary || '(タイトルなし)';
-    // const calendarTag = event?.calendarLabel ? ` [${event.calendarLabel}]` : '';
     const locationTag = event?.location ? ` （場所: ${event.location}）` : '';
     const prefix = timeLabel ? `${timeLabel} ` : '';
-    return `• ${prefix}${title}${calendarTag}${locationTag}`;
+    return `• ${prefix}${title}${locationTag}`;
   });
 
   return `${header}\n${lines.join('\n')}`;

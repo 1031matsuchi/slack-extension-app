@@ -121,9 +121,12 @@ describe('calendar-reminder-bot reminder-service', () => {
     );
 
     const lines = text.split('\n');
-    assert(lines[1].includes('【終日】 期末考査 [全体行事]'));
-    assert(lines[2].includes('08:30 朝礼 [全体行事]'));
-    assert(lines[3].includes('15:00〜16:00 職員会議 [職員室] （場所: 会議室）'));
+    assert(lines[1].includes('【終日】 期末考査'));
+    assert(lines[2].includes('08:30 朝礼'));
+    assert(lines[3].includes('15:00〜16:00 職員会議 （場所: 会議室）'));
+    // カレンダータグは UI に表示しないこと
+    assert(!text.includes('[全体行事]'));
+    assert(!text.includes('[職員室]'));
 
     // 無効な文字列や Invalid Date を渡しても例外にならず日付表示を省略すること
     const invalidStrMsg = formatReminderMessage([], '2026年12月9日（水）');
