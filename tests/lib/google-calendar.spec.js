@@ -918,6 +918,8 @@ describe('google-calendar', () => {
   it('should format and shift JST dates accurately across month boundaries', () => {
     assert.strictEqual(formatJstDateString('2026-12-08'), '2026-12-08');
     assert.strictEqual(formatJstDateString('2026-12-08T16:00:00Z'), '2026-12-09');
+    assert.throws(() => formatJstDateString('2026年12月9日（水）'), /無効な日付が指定されました/);
+    assert.throws(() => formatJstDateString(new Date('invalid')), /無効な日付が指定されました/);
     assert.strictEqual(shiftJstDateString('2026-12-01', -1), '2026-11-30');
     assert.strictEqual(shiftJstDateString('2026-12-31', 1), '2027-01-01');
     assert.deepEqual(sortCalendarEvents(null), []);

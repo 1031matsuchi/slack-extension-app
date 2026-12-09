@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 import {
+  formatJapaneseDate,
   formatReminderMessage,
+  REMINDER_SLOT,
   resolveReminderTargetDate,
   sendDailyReminders,
   shouldSendReminder,
@@ -11,21 +13,21 @@ describe('calendar-reminder-bot reminder-service', () => {
   it('should resolve morning (today) and evening (tomorrow) target dates in JST', () => {
     // 2026-12-08 は火曜日（平日）
     const morning = resolveReminderTargetDate('2026-12-08T08:00:00+09:00');
-    assert.strictEqual(morning.slot, 'morning');
+    assert.strictEqual(morning.slot, REMINDER_SLOT.MORNING);
     assert.strictEqual(morning.isTomorrow, false);
     assert.strictEqual(morning.targetDateStr, '2026-12-08');
     assert.strictEqual(morning.isWeekend, false);
-    assert.strictEqual(morning.displayDateStr, '2026年12月8日（火）');
+    assert.strictEqual(formatJapaneseDate(morning.targetDateStr), '2026年12月8日（火）');
 
     const evening = resolveReminderTargetDate('2026-12-08T18:00:00+09:00');
-    assert.strictEqual(evening.slot, 'evening');
+    assert.strictEqual(evening.slot, REMINDER_SLOT.EVENING);
     assert.strictEqual(evening.isTomorrow, true);
     assert.strictEqual(evening.targetDateStr, '2026-12-09');
     assert.strictEqual(evening.isWeekend, false);
-    assert.strictEqual(evening.displayDateStr, '2026年12月9日（水）');
+    assert.strictEqual(formatJapaneseDate(evening.targetDateStr), '2026年12月9日（水）');
 
     // slot 明示指定は時刻より優先される
-    const forcedEvening = resolveReminderTargetDate('2026-12-08T08:00:00+09:00', 'evening');
+    const forcedEvening = resolveReminderTargetDate('2026-12-08T08:00:00+09:00', REMINDER_SLOT.EVENING);
     assert.strictEqual(forcedEvening.targetDateStr, '2026-12-09');
     assert.strictEqual(forcedEvening.isTomorrow, true);
   });
@@ -36,49 +38,49 @@ describe('calendar-reminder-bot reminder-service', () => {
       {
         label: '金曜18時(対象=土) 0件',
         now: '2026-12-04T18:00:00+09:00',
-        slot: 'evening',
+        slot: REMINDER_SLOT.EVENING,
         events: [],
         expectSend: false,
       },
       {
         label: '土曜8時(対象=土) 0件',
         now: '2026-12-05T08:00:00+09:00',
-        slot: 'morning',
+        slot: REMINDER_SLOT.MORNING,
         events: [],
         expectSend: false,
       },
       {
         label: '土曜18時(対象=日) 0件',
         now: '2026-12-05T18:00:00+09:00',
-        slot: 'evening',
+        slot: REMINDER_SLOT.EVENING,
         events: [],
         expectSend: false,
       },
       {
         label: '日曜8時(対象=日) 0件',
         now: '2026-12-06T08:00:00+09:00',
-        slot: 'morning',
+        slot: REMINDER_SLOT.MORNING,
         events: [],
         expectSend: false,
       },
       {
         label: '日曜18時(対象=月) 0件',
         now: '2026-12-06T18:00:00+09:00',
-        slot: 'evening',
+        slot: REMINDER_SLOT.EVENING,
         events: [],
         expectSend: true,
       },
       {
         label: '土曜8時(対象=土) 1件あり',
         now: '2026-12-05T08:00:00+09:00',
-        slot: 'morning',
+        slot: REMINDER_SLOT.MORNING,
         events: [{ summary: '部活試合' }],
         expectSend: true,
       },
       {
         label: '月曜8時(対象=月) 0件',
         now: '2026-12-07T08:00:00+09:00',
-        slot: 'morning',
+        slot: REMINDER_SLOT.MORNING,
         events: [],
         expectSend: true,
       },
@@ -122,6 +124,12 @@ describe('calendar-reminder-bot reminder-service', () => {
     assert(lines[1].includes('【終日】 期末考査 [全体行事]'));
     assert(lines[2].includes('08:30 朝礼 [全体行事]'));
     assert(lines[3].includes('15:00〜16:00 職員会議 [職員室] （場所: 会議室）'));
+
+    // 無効な文字列や Invalid Date を渡しても例外にならず日付表示を省略すること
+    const invalidStrMsg = formatReminderMessage([], '2026年12月9日（水）');
+    assert(invalidStrMsg.includes('📅 *本日の予定*'));
+    const invalidDateMsg = formatReminderMessage([], new Date('invalid'));
+    assert(invalidDateMsg.includes('📅 *本日の予定*'));
   });
 
   it('should skip weekend 0-event workspaces and isolate failures across workspaces', async () => {
@@ -163,7 +171,7 @@ describe('calendar-reminder-bot reminder-service', () => {
     const summary = await sendDailyReminders({
       postMessage,
       now: '2026-12-05T08:00:00+09:00',
-      slot: 'morning',
+      slot: REMINDER_SLOT.MORNING,
       prismaClient: fakePrisma,
       getReminderCalendarsFn,
       getEventsForDateByCalendarIdsFn: getEventsFn,

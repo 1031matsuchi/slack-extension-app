@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { pollExternalNotifications } from '../apps/calendar-reminder-bot/services/external-notify-service.js';
-import { sendDailyReminders } from '../apps/calendar-reminder-bot/services/reminder-service.js';
+import { REMINDER_SLOT, sendDailyReminders } from '../apps/calendar-reminder-bot/services/reminder-service.js';
 import { prisma } from '../lib/prisma.js';
 import { isValidConfigValue } from '../lib/slack-app-factory.js';
 
@@ -29,7 +29,7 @@ const parseCronQuery = (rawUrl) => {
     const parsed = new URL(rawUrl || '/cron/remind', 'http://localhost');
     const rawSlot = parsed.searchParams.get('slot');
     const rawMode = parsed.searchParams.get('mode');
-    const slot = rawSlot === 'morning' || rawSlot === 'evening' ? rawSlot : null;
+    const slot = rawSlot === REMINDER_SLOT.MORNING || rawSlot === REMINDER_SLOT.EVENING ? rawSlot : null;
     const mode = rawMode === 'reminder' || rawMode === 'external' ? rawMode : 'all';
     return { slot, mode };
   } catch {

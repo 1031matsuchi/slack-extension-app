@@ -11,27 +11,48 @@ const JST_TIMEZONE = 'Asia/Tokyo';
 const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土'];
 
 /**
- * YYYY-MM-DD 形式の日付文字列から JST 基準の曜日・土日フラグ・表示用文字列を構築する
- * マシンのローカルタイムゾーンに依存しないよう UTC 日付として安全に曜日を計算する
+ * リマインド配信スロットの定数定義（スペルミス防止のため文字列リテラル直書きを避ける）
+ * - MORNING: 朝配信（当日分）
+ * - EVENING: 夕方配信（翌日分）
+ */
+export const REMINDER_SLOT = Object.freeze({
+  MORNING: 'morning',
+  EVENING: 'evening',
+});
+
+/**
+ * 日付文字列から JST基準の日付メタデータ（曜日・土日判定）を返す
  *
  * @param {string} dateStr - 'YYYY-MM-DD' 形式の日付文字列
- * @returns {{ targetDateStr: string, displayDateStr: string, dayOfWeek: number, isWeekend: boolean }}
+ * @returns {{ targetDateStr: string, dayOfWeek: number, isWeekend: boolean }}
  */
 const buildDateMeta = (dateStr) => {
   const [year, month, day] = dateStr.split('-').map(Number);
   const utcDate = new Date(Date.UTC(year, month - 1, day));
   const dayOfWeek = utcDate.getUTCDay();
-  const weekdayLabel = WEEKDAY_LABELS[dayOfWeek];
   return {
     targetDateStr: dateStr,
-    displayDateStr: `${year}年${month}月${day}日（${weekdayLabel}）`,
     dayOfWeek,
     isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
   };
 };
 
 /**
- * ISO 8601 日時文字列を JST の HH:MM 形式へ変換する
+ * 'YYYY-MM-DD' 形式の日付文字列を日本語の表示用文字列（例: '2026年12月9日（水）'）へ整形する
+ * 表示ロジックを日付計算（buildDateMeta）から分離し、表示のタイミングで呼び出す
+ *
+ * @param {string} dateStr - 'YYYY-MM-DD' 形式の日付文字列
+ * @returns {string} 日本語の表示用日付文字列
+ */
+export function formatJapaneseDate(dateStr) {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const { dayOfWeek } = buildDateMeta(dateStr);
+  const weekdayLabel = WEEKDAY_LABELS[dayOfWeek];
+  return `${year}年${month}月${day}日（${weekdayLabel}）`;
+}
+
+/**
+ * ISO8601日時文字列をJST基準のHH:MM形式へ変換する
  *
  * @param {string | undefined} dateTimeStr - ISO 8601 日時文字列
  * @returns {string} 'HH:MM' 形式の時刻（変換不可時は空文字）
@@ -53,19 +74,20 @@ const formatJstTime = (dateTimeStr) => {
 };
 
 /**
- * 実行日時とスロット（morning / evening）からリマインド対象日と土日判定を解決する
- * - morning（または未指定で JST 12:00 未満）: 当日分（isTomorrow: false）
- * - evening（または未指定で JST 12:00 以降）: 翌日分（isTomorrow: true）
+ * 現在日時をもとにリマインドすべき日付のメタデータを返す。
+ *
+ * 現在が午前の場合は当日分、午後の場合は翌日分を返す。
  *
  * @param {Date | string} [now=new Date()] - 基準となる現在日時
  * @param {'morning' | 'evening' | null} [slot=null] - 明示指定スロット（クエリパラメータ等）
- * @returns {{ slot: 'morning' | 'evening', isTomorrow: boolean, targetDateStr: string, displayDateStr: string, dayOfWeek: number, isWeekend: boolean }}
+ * @returns {{ slot: 'morning' | 'evening', isTomorrow: boolean, targetDateStr: string, dayOfWeek: number, isWeekend: boolean }}
  */
 export function resolveReminderTargetDate(now = new Date(), slot = null) {
+  // 現在日時を日本時間にして取り出す
   const baseDate = now instanceof Date ? now : new Date(now);
   const todayJst = formatJstDateString(baseDate);
 
-  // Node.js の Intl は深夜 0 時を '24' として返す場合があるため % 24 で 0〜23 に正規化する
+  // 時分秒の時を日本時間にして取り出す
   const jstHour =
     Number(
       new Intl.DateTimeFormat('en-US', {
@@ -75,8 +97,14 @@ export function resolveReminderTargetDate(now = new Date(), slot = null) {
       }).format(baseDate),
     ) % 24;
 
-  const resolvedSlot = slot === 'morning' || slot === 'evening' ? slot : jstHour < 12 ? 'morning' : 'evening';
-  const isTomorrow = resolvedSlot === 'evening';
+  const resolvedSlot =
+    slot === REMINDER_SLOT.MORNING || slot === REMINDER_SLOT.EVENING
+      ? slot
+      : jstHour < 12
+        ? REMINDER_SLOT.MORNING
+        : REMINDER_SLOT.EVENING;
+  // 現在日時が午後の場合は翌日分の予定を通知する
+  const isTomorrow = resolvedSlot === REMINDER_SLOT.EVENING;
   const targetDateStr = isTomorrow ? shiftJstDateString(todayJst, 1) : todayJst;
 
   return {
@@ -87,9 +115,9 @@ export function resolveReminderTargetDate(now = new Date(), slot = null) {
 }
 
 /**
- * リマインド通知を送信すべきかどうかを判定する（REM-06: 土日 0 件無通知ルール）
- * - 予定が 1 件以上ある場合: 曜日を問わず常に通知する（true）
- * - 予定が 0 件の場合: 対象日が平日（月〜金）なら通知し（true）、土日なら無通知（false）
+ * リマインド通知を送信すべきかどうかを判定する
+ * - 予定が1件以上ある場合: 曜日を問わず常に通知する（true）
+ * - 予定が0件の場合: 対象日が平日（月〜金）なら通知（true）、土日なら無通知（false）
  *
  * @param {Array<object>} events - 対象日の集約予定配列
  * @param {boolean} isWeekend - 対象日が土曜日または日曜日かどうか
@@ -104,28 +132,31 @@ export function shouldSendReminder(events, isWeekend) {
 }
 
 /**
- * 予定一覧を Slack 投稿用テキストへ整形する（REM-05）
+ * 予定一覧をSlack投稿用テキストへ整形する
  * 終日予定 → 時間指定予定（開始時刻昇順）にソートし、時刻・タイトル・取得元カレンダー名・場所を表示する
  *
  * @param {Array<object>} events - Google Calendar イベント配列
- * @param {object | Date | string} [optionsOrDate={}] - 整形オプション（{ targetDateStr, displayDateStr, isTomorrow }）または Date/文字列
+ * @param {object | Date | string} [optionsOrDate={}] - 整形オプション（{ targetDateStr(YYYY-MM-DD), isTomorrow(翌日分の予定を通知するかのbool) }）または Date/日付文字列
  * @returns {string} Slack 投稿用テキスト
  */
 export function formatReminderMessage(events, optionsOrDate = {}) {
   let isTomorrow = false;
-  let displayDateStr = '';
+  let targetDateStr = '';
 
   if (optionsOrDate instanceof Date || typeof optionsOrDate === 'string') {
-    displayDateStr = buildDateMeta(formatJstDateString(optionsOrDate)).displayDateStr;
+    try {
+      targetDateStr = formatJstDateString(optionsOrDate);
+    } catch {
+      // 無効な Date や解釈できない文字列の場合は日付表示を省略する
+    }
   } else if (optionsOrDate && typeof optionsOrDate === 'object') {
     isTomorrow = Boolean(optionsOrDate.isTomorrow);
-    if (optionsOrDate.displayDateStr) {
-      displayDateStr = optionsOrDate.displayDateStr;
-    } else if (optionsOrDate.targetDateStr) {
-      displayDateStr = buildDateMeta(optionsOrDate.targetDateStr).displayDateStr;
+    if (optionsOrDate.targetDateStr) {
+      targetDateStr = optionsOrDate.targetDateStr;
     }
   }
 
+  const displayDateStr = targetDateStr ? formatJapaneseDate(targetDateStr) : '';
   const dayLabel = isTomorrow ? '明日' : '本日';
   const header = displayDateStr ? `📅 *${dayLabel}の予定（${displayDateStr}）*` : `📅 *${dayLabel}の予定*`;
 
@@ -140,7 +171,7 @@ export function formatReminderMessage(events, optionsOrDate = {}) {
       ? '【終日】'
       : `${formatJstTime(event?.start?.dateTime)}${event?.end?.dateTime ? `〜${formatJstTime(event.end.dateTime)}` : ''}`;
     const title = event?.summary || '(タイトルなし)';
-    const calendarTag = event?.calendarLabel ? ` [${event.calendarLabel}]` : '';
+    // const calendarTag = event?.calendarLabel ? ` [${event.calendarLabel}]` : '';
     const locationTag = event?.location ? ` （場所: ${event.location}）` : '';
     const prefix = timeLabel ? `${timeLabel} ` : '';
     return `• ${prefix}${title}${calendarTag}${locationTag}`;
@@ -185,7 +216,11 @@ export async function sendDailyReminders({
 
   // targetDate が明示指定された場合はその日付を対象とし、通常時は now + slot から解決する
   const targetInfo = targetDate
-    ? { slot: slot ?? 'morning', isTomorrow: slot === 'evening', ...buildDateMeta(formatJstDateString(targetDate)) }
+    ? {
+        slot: slot ?? REMINDER_SLOT.MORNING,
+        isTomorrow: slot === REMINDER_SLOT.EVENING,
+        ...buildDateMeta(formatJstDateString(targetDate)),
+      }
     : resolveReminderTargetDate(now, slot);
 
   // 通知先チャンネルが設定済みの全ワークスペースを取得する（複数共有カレンダー対応のため googleCalendarId の有無は問わない）

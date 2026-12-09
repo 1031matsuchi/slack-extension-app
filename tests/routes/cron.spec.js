@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
+import { REMINDER_SLOT } from '../../apps/calendar-reminder-bot/services/reminder-service.js';
 import { handleCronRemindRequest } from '../../routes/cron.js';
 
 const createMockRes = () => {
@@ -65,7 +66,7 @@ describe('routes/cron handleCronRemindRequest', () => {
 
     assert.strictEqual(res.statusCode, 200);
     assert.strictEqual(sendRemindersMock.mock.callCount(), 1);
-    assert.strictEqual(sendRemindersMock.mock.calls[0].arguments[0].slot, 'evening');
+    assert.strictEqual(sendRemindersMock.mock.calls[0].arguments[0].slot, REMINDER_SLOT.EVENING);
     assert.strictEqual(pollExternalMock.mock.callCount(), 1);
     const parsed = JSON.parse(res.body);
     assert.strictEqual(parsed.status, 'ok');
