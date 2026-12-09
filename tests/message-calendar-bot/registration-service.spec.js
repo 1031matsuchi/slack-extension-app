@@ -1137,4 +1137,60 @@ describe('message-calendar-bot registration service', () => {
     assert(sectionText.includes('同じ時間帯に別の予定がすでに登録されています'));
     assert(sectionText.includes('同じ時間帯に重なっています'));
   });
+
+  it('should register all extracted events when a message contains multiple events', async () => {
+    let insertedCount = 0;
+    const insertEventFn = mock.fn(async (_wsId, ev) => {
+      insertedCount += 1;
+      return { id: `evt_${insertedCount}`, summary: ev.title };
+    });
+
+    const result = await handleReactionAdded(
+      {
+        event: {
+          reaction: 'calendar',
+          user: 'U_REACTOR',
+          event_ts: '1700000001.000000',
+          item: { type: 'message', channel: 'C123', ts: '1700000000.001001' },
+        },
+        context: { teamId: 'W_TEAM_1' },
+        client: fakeClient,
+        logger: fakeLogger,
+      },
+      {
+        extractEventsFn: mock.fn(async () => ({
+          hasEvent: true,
+          events: [
+            {
+              hasEvent: true,
+              title: '地殻変動対応訓練',
+              allDay: false,
+              date: null,
+              endDate: null,
+              startDateTime: '2026-11-09T12:10:00+09:00',
+              endDateTime: '2026-11-09T13:10:00+09:00',
+            },
+            {
+              hasEvent: true,
+              title: '担任は病院休暇で不在',
+              allDay: true,
+              date: '2026-11-11',
+              endDate: null,
+              startDateTime: null,
+              endDateTime: null,
+            },
+          ],
+        })),
+        getCalendarsFn: mock.fn(async () => SINGLE_CALENDAR),
+        findSimilarEventsFn: mock.fn(async () => []),
+        insertEventFn,
+        prismaClient: fakePrisma,
+      },
+    );
+
+    assert.strictEqual(result.outcome, 'processed-multiple');
+    assert.strictEqual(result.results.length, 2);
+    assert.strictEqual(insertEventFn.mock.callCount(), 2);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 2);
+  });
 });

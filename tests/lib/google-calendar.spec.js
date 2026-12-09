@@ -842,4 +842,59 @@ describe('google-calendar', () => {
     assert.strictEqual(similar[0].isExactMatch, true);
     assert.strictEqual(similar[1].isExactMatch, false);
   });
+
+  it('should convert inclusive endDate to exclusive (+1 day) for multi-day all-day events', () => {
+    const resource = buildGoogleEventResource({
+      title: '冬休み合宿',
+      allDay: true,
+      date: '2026-12-20',
+      endDate: '2026-12-25',
+    });
+
+    assert.deepEqual(resource.start, { date: '2026-12-20' });
+    assert.deepEqual(resource.end, { date: '2026-12-26' });
+  });
+
+  it('should detect exact match and mid-range overlap for multi-day all-day events', async () => {
+    const fakeCalendar = {
+      events: {
+        list: mock.fn(async () => ({
+          data: {
+            items: [
+              {
+                id: 'multi-exact',
+                summary: '冬休み合宿',
+                start: { date: '2026-12-20' },
+                end: { date: '2026-12-26' },
+              },
+              {
+                id: 'mid-event',
+                summary: '別会議',
+                start: { dateTime: '2026-12-22T10:00:00+09:00' },
+                end: { dateTime: '2026-12-22T11:00:00+09:00' },
+              },
+            ],
+          },
+        })),
+      },
+    };
+
+    const similar = await findSimilarEvents(
+      'T100',
+      {
+        title: '冬休み合宿',
+        allDay: true,
+        date: '2026-12-20',
+        endDate: '2026-12-25',
+      },
+      { calendarClient: fakeCalendar, googleCalendarId: 'cal@group.calendar.google.com' },
+    );
+
+    assert.strictEqual(similar.length, 2);
+    assert.strictEqual(similar[0].id, 'multi-exact');
+    assert.strictEqual(similar[0].isExactMatch, true);
+    assert.strictEqual(similar[1].id, 'mid-event');
+    assert.strictEqual(similar[1].isExactMatch, false);
+    assert.strictEqual(similar[1].isTimeOverlap, true);
+  });
 });
