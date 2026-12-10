@@ -52,10 +52,6 @@
             class="text-xs text-slate-700 bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200"></span>
         </div>
         <div id="reviewActionButtons" class="flex items-center gap-2">
-          <button onclick="selectDuplicateRows()"
-            class="px-3 py-1.5 border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg text-xs font-semibold">
-            重複行を選択
-          </button>
           <button id="deleteSelectedBtn" onclick="deleteSelectedRows()" disabled
             class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold">
             チェックした予定を削除 (<span id="selectedCount">0</span>)
@@ -395,14 +391,6 @@
     function toggleSelectAll(checked) {
       getVisibleEventEntries().forEach(({ item }) => {
         item.selected = checked;
-      });
-      renderTable();
-    }
-
-    // 「重複行を選択」ボタンが押されたとき、重複フラグが付いた行だけ一括チェックする関数
-    function selectDuplicateRows() {
-      getVisibleEventEntries().forEach(({ item }) => {
-        item.selected = Boolean(item.isDuplicate);
       });
       renderTable();
     }
