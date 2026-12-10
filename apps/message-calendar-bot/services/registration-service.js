@@ -1,6 +1,6 @@
 import { deleteEvent, findSimilarEvents, getRegistrationCalendars, insertEvent } from '../../../lib/google-calendar.js';
 import { prisma } from '../../../lib/prisma.js';
-import { extractEventFromText, extractMessageText, formatEventSummary } from './event-extraction.js';
+import { extractEventsFromText, extractMessageText, formatEventSummary } from './event-extraction.js';
 
 // 📅 / 📆 リアクションを起点に予定登録・削除を行う Bot の中核フロー
 // リスナー（Slack とのやり取り）と分離し、ここでは業務ロジックだけを扱う
@@ -297,6 +297,22 @@ const buildCalendarSelectBlocks = (event, calendars, base) => {
 };
 
 /**
+ * YYYY-MM-DD 形式の日付文字列から 1 日前の YYYY-MM-DD を算出する
+ * Google Calendar API の終日終了日（排他的・翌日指定）をアプリ表示用の最終日（inclusive）へ戻すために使う
+ *
+ * @param {string} dateString - YYYY-MM-DD 形式の日付
+ * @returns {string | null} 1日前の YYYY-MM-DD（不正値の場合は null）
+ */
+const subtractOneDayFromDateString = (dateString) => {
+  if (typeof dateString !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateString)) {
+    return null;
+  }
+  const [year, month, day] = dateString.split('-').map(Number);
+  const prev = new Date(Date.UTC(year, month - 1, day - 1));
+  return `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}-${String(prev.getUTCDate()).padStart(2, '0')}`;
+};
+
+/**
  * Google カレンダーから返された予定を、サマリー表示用の予定データへ変換する
  *
  * @param {object} item - findSimilarEvents が返した予定（{ id, title, start, end }）
@@ -304,9 +320,41 @@ const buildCalendarSelectBlocks = (event, calendars, base) => {
  */
 const toSummaryEvent = (item) => {
   if (item?.start?.date) {
-    return { title: item.title, allDay: true, date: item.start.date };
+    // Google API の end.date は排他的（翌日）なので 1 日戻し、開始日より後なら連日予定の最終日として扱う
+    const inclusiveEndDate = subtractOneDayFromDateString(item?.end?.date);
+    const endDate = inclusiveEndDate && inclusiveEndDate > item.start.date ? inclusiveEndDate : null;
+    return { title: item.title, allDay: true, date: item.start.date, endDate };
   }
-  return { title: item.title, allDay: false, startDateTime: item?.start?.dateTime ?? null };
+  return {
+    title: item.title,
+    allDay: false,
+    startDateTime: item?.start?.dateTime ?? null,
+    endDateTime: item?.end?.dateTime ?? null,
+  };
+};
+
+/**
+ * 完全一致の予定（同じ日時・同じタイトル）が見つかったときの重複スキップ通知用 Block Kit を構築する
+ * 同じ予定の二重登録を防ぐため、確認ボタンは出さずに自動で弾いた旨を案内する
+ *
+ * @param {object} event - 新規登録しようとした予定データ
+ * @param {Array<object>} exactEvents - findSimilarEvents が返した完全一致予定の一覧
+ * @param {object} calendar - 登録先カレンダー
+ * @returns {Array<object>} Block Kit の blocks
+ */
+const buildExactDuplicateBlocks = (event, exactEvents, calendar) => {
+  const lines = [
+    '⚠️ 同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+    `対象カレンダー: ${calendar.label}`,
+    `対象予定: ${formatEventSummary(event)}`,
+    '登録済み:',
+  ];
+  for (const item of exactEvents) {
+    const summary = formatEventSummary(toSummaryEvent(item));
+    const link = item.htmlLink ? ` (<${item.htmlLink}|Google カレンダーで開く>)` : '';
+    lines.push(`• ${summary}${link}`);
+  }
+  return [{ type: 'section', text: { type: 'mrkdwn', text: lines.join('\n') } }];
 };
 
 /**
@@ -319,13 +367,23 @@ const toSummaryEvent = (item) => {
  * @returns {Array<object>} Block Kit の blocks
  */
 const buildSimilarConfirmBlocks = (event, similarEvents, base) => {
-  const lines = ['⚠️ 似た予定がすでに登録されています。', `新: ${formatEventSummary(event)}`, '登録済み:'];
+  const isTimeOverlapOnly =
+    similarEvents.length > 0 &&
+    similarEvents.every((item) => item?.isTimeOverlap && (!item?.matchedKeywords || item.matchedKeywords.length === 0));
+  const heading = isTimeOverlapOnly
+    ? '⚠️ 同じ時間帯に別の予定がすでに登録されています。'
+    : '⚠️ 似た予定がすでに登録されています。';
+  const lines = [heading, `新: ${formatEventSummary(event)}`, '登録済み:'];
   for (const item of similarEvents) {
     const summary = formatEventSummary(toSummaryEvent(item));
-    // キーワード一致で検出された場合は、なぜ似ていると判断したか分かるよう一致したキーワードを表示する
-    const keywordNote =
-      item.matchedKeywords?.length > 0 ? `（キーワード「${item.matchedKeywords.join('」「')}」が一致）` : '';
-    lines.push(`• ${summary}${keywordNote}`);
+    // キーワード一致・時間重複のどちらで検出されたか分かるよう理由を添える
+    const reasonNote =
+      item.matchedKeywords?.length > 0
+        ? `（キーワード「${item.matchedKeywords.join('」「')}」が一致）`
+        : item.isTimeOverlap
+          ? '（同じ時間帯に重なっています）'
+          : '';
+    lines.push(`• ${summary}${reasonNote}`);
   }
   const elements = [
     {
@@ -661,13 +719,23 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     calendarsPromise.catch(() => {});
 
     // 3. Gemini で予定を抽出する（基準日はリアクションが押された日時・JST）
+    //    複数行の予定表などにも対応するため、常に予定配列（extractedEvents）として扱う
     const eventTsSeconds = Number(event?.event_ts);
     const referenceDate = Number.isFinite(eventTsSeconds) ? new Date(eventTsSeconds * 1000) : new Date();
-    const extractEventFn = deps.extractEventFn ?? extractEventFromText;
-    let extracted;
+    let extractedEvents = [];
     const extractStartedAt = startTimer();
     try {
-      extracted = await extractEventFn(messageText, { referenceDate, env: deps.env });
+      if (deps.extractEventsFn) {
+        const result = await deps.extractEventsFn(messageText, { referenceDate, env: deps.env });
+        extractedEvents = result?.hasEvent && Array.isArray(result.events) ? result.events : [];
+      } else if (deps.extractEventFn) {
+        // 既存の単一予定 DI（テスト互換用）
+        const single = await deps.extractEventFn(messageText, { referenceDate, env: deps.env });
+        extractedEvents = single?.hasEvent ? [single] : [];
+      } else {
+        const result = await extractEventsFromText(messageText, { referenceDate, env: deps.env });
+        extractedEvents = result?.hasEvent && Array.isArray(result.events) ? result.events : [];
+      }
     } catch (error) {
       logger?.error?.(error);
       await postThreadReply(
@@ -679,10 +747,10 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       );
       return { outcome: 'extraction-error', error };
     }
-    logger?.debug?.(`reaction_added: Gemini 抽出 ${elapsedMs(extractStartedAt)}ms`);
+    logger?.debug?.(`reaction_added: Gemini 抽出 ${elapsedMs(extractStartedAt)}ms（${extractedEvents.length}件）`);
 
     // 予定として読み取れなかった場合はその旨をスレッドへ返す（無言にしない）
-    if (!extracted?.hasEvent) {
+    if (extractedEvents.length === 0) {
       await postThreadReply(
         client,
         channelId,
@@ -732,62 +800,100 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     //    既定はワークスペースごとに Home の共有カレンダー欄で設定する（委員会用・学年全体用などの使い分け用）
     const targetCalendar = calendars.length === 1 ? calendars[0] : (calendars.find((cal) => cal.isDefault) ?? null);
     if (targetCalendar) {
-      const similarStartedAt = startTimer();
-      const similar = await findSimilarEventsSafe(
-        { workspaceId, event: extracted, calendar: targetCalendar, logger },
-        deps,
-      );
-      logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
-      if (similar.length > 0) {
-        await client.chat.postMessage({
-          channel: channelId,
-          thread_ts: messageTs,
-          text: '似た予定がすでに登録されています。どうしますか？',
-          blocks: buildSimilarConfirmBlocks(extracted, similar, {
-            workspaceId,
+      const results = [];
+      for (const extractedItem of extractedEvents) {
+        try {
+          const similarStartedAt = startTimer();
+          const similar = await findSimilarEventsSafe(
+            { workspaceId, event: extractedItem, calendar: targetCalendar, logger },
+            deps,
+          );
+          logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
+          const exactMatches = similar.filter((item) => item?.isExactMatch);
+          if (exactMatches.length > 0) {
+            await client.chat.postMessage({
+              channel: channelId,
+              thread_ts: messageTs,
+              text: '同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+              blocks: buildExactDuplicateBlocks(extractedItem, exactMatches, targetCalendar),
+            });
+            results.push({ outcome: 'exact-duplicate', title: extractedItem.title });
+            continue;
+          }
+          if (similar.length > 0) {
+            await client.chat.postMessage({
+              channel: channelId,
+              thread_ts: messageTs,
+              text: '似た予定がすでに登録されています。どうしますか？',
+              blocks: buildSimilarConfirmBlocks(extractedItem, similar, {
+                workspaceId,
+                channelId,
+                messageTs,
+                reactorUserId,
+                event: extractedItem,
+                calendarId: targetCalendar.googleCalendarId,
+                similarEventIds: similar.map((item) => item.id),
+              }),
+            });
+            results.push({ outcome: 'awaiting-similar-confirmation', title: extractedItem.title });
+            continue;
+          }
+          const registerStartedAt = startTimer();
+          const result = await registerToCalendar(
+            {
+              workspaceId,
+              channelId,
+              messageTs,
+              reactorUserId,
+              event: extractedItem,
+              calendar: targetCalendar,
+              client,
+              logger,
+            },
+            deps,
+          );
+          logger?.debug?.(
+            `reaction_added: 登録全体 ${elapsedMs(registerStartedAt)}ms（フロー全体 ${elapsedMs(flowStartedAt)}ms）`,
+          );
+          results.push({ outcome: 'registered', ...result });
+        } catch (itemError) {
+          // 複数予定のうち1件が失敗しても残りの予定の登録を止めない（単一予定時は外側の catch へ送る）
+          if (extractedEvents.length === 1) {
+            throw itemError;
+          }
+          logger?.error?.(itemError);
+          await postThreadReply(
+            client,
             channelId,
             messageTs,
-            reactorUserId,
-            event: extracted,
-            calendarId: targetCalendar.googleCalendarId,
-            similarEventIds: similar.map((item) => item.id),
-          }),
-        });
-        return { outcome: 'awaiting-similar-confirmation' };
+            `「${extractedItem.title}」の登録中にエラーが発生しました。（${itemError.message}）`,
+            logger,
+          );
+          results.push({ outcome: 'error', title: extractedItem.title, error: itemError });
+        }
       }
-      const registerStartedAt = startTimer();
-      const result = await registerToCalendar(
-        {
+
+      if (extractedEvents.length === 1) {
+        return results[0];
+      }
+      return { outcome: 'processed-multiple', results };
+    }
+
+    for (const extractedItem of extractedEvents) {
+      await client.chat.postMessage({
+        channel: channelId,
+        thread_ts: messageTs,
+        text: '登録先のカレンダーを選んでください。',
+        blocks: buildCalendarSelectBlocks(extractedItem, calendars, {
           workspaceId,
           channelId,
           messageTs,
           reactorUserId,
-          event: extracted,
-          calendar: targetCalendar,
-          client,
-          logger,
-        },
-        deps,
-      );
-      logger?.debug?.(
-        `reaction_added: 登録全体 ${elapsedMs(registerStartedAt)}ms（フロー全体 ${elapsedMs(flowStartedAt)}ms）`,
-      );
-      return { outcome: 'registered', ...result };
+          event: extractedItem,
+        }),
+      });
     }
-
-    await client.chat.postMessage({
-      channel: channelId,
-      thread_ts: messageTs,
-      text: '登録先のカレンダーを選んでください。',
-      blocks: buildCalendarSelectBlocks(extracted, calendars, {
-        workspaceId,
-        channelId,
-        messageTs,
-        reactorUserId,
-        event: extracted,
-      }),
-    });
-    return { outcome: 'awaiting-calendar-selection' };
+    return { outcome: 'awaiting-calendar-selection', count: extractedEvents.length };
   } catch (error) {
     logger?.error?.(error);
     await postThreadReply(
@@ -855,6 +961,14 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
       { workspaceId: value.workspaceId, event: value.event, calendar, logger },
       deps,
     );
+    const exactMatches = similar.filter((item) => item?.isExactMatch);
+    if (exactMatches.length > 0) {
+      await respond?.({
+        text: '同じ予定がすでにカレンダーに登録されているため、登録をスキップしました。',
+        blocks: buildExactDuplicateBlocks(value.event, exactMatches, calendar),
+      });
+      return { outcome: 'exact-duplicate' };
+    }
     if (similar.length > 0) {
       await respond?.({
         text: '似た予定がすでに登録されています。どうしますか？',
