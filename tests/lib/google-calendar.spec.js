@@ -306,11 +306,16 @@ describe('google-calendar', () => {
       { calendarClient: fakeCalendar, prismaClient: fakePrisma },
     );
 
-    assert.strictEqual(similar.length, 1);
+    // 完全一致（old_1）を先頭、同時間帯の別タイトル（other_1）を2番目に返す
+    assert.strictEqual(similar.length, 2);
     assert.strictEqual(similar[0].id, 'old_1');
     assert.strictEqual(similar[0].title, 'ダンスバトル');
+    assert.strictEqual(similar[0].isExactMatch, true);
     // 完全一致の場合は matchedKeywords は空（キーワード注記を付けない）
     assert.deepEqual(similar[0].matchedKeywords, []);
+    assert.strictEqual(similar[1].id, 'other_1');
+    assert.strictEqual(similar[1].isExactMatch, false);
+    assert.strictEqual(similar[1].isTimeOverlap, true);
     const listArgs = listMock.mock.calls[0].arguments[0];
     // 検索範囲は新規予定の開始の前後2日（キーワード一致も見るため）
     assert.strictEqual(listArgs.timeMin, '2026-11-26T03:00:00.000Z');
@@ -351,14 +356,31 @@ describe('google-calendar', () => {
       { calendarClient: fakeCalendar, prismaClient: fakePrisma },
     );
     assert.strictEqual(matched.length, 1);
+    assert.strictEqual(matched[0].isExactMatch, true);
 
-    const notMatched = await findSimilarEvents(
+    // 同じ時間帯でタイトルが異なる予定は「完全一致ではない確認対象（時間重複）」として検出する
+    const timeOverlapped = await findSimilarEvents(
       'T100',
       {
         title: '別の会議',
         allDay: false,
         startDateTime: '2026-11-28T12:00:00+09:00',
         endDateTime: '2026-11-28T13:00:00+09:00',
+      },
+      { calendarClient: fakeCalendar, prismaClient: fakePrisma },
+    );
+    assert.strictEqual(timeOverlapped.length, 1);
+    assert.strictEqual(timeOverlapped[0].isExactMatch, false);
+    assert.strictEqual(timeOverlapped[0].isTimeOverlap, true);
+
+    // 時間帯もタイトル・キーワードも重ならない予定は検出しない
+    const notMatched = await findSimilarEvents(
+      'T100',
+      {
+        title: '別の会議',
+        allDay: false,
+        startDateTime: '2026-11-28T14:00:00+09:00',
+        endDateTime: '2026-11-28T15:00:00+09:00',
       },
       { calendarClient: fakeCalendar, prismaClient: fakePrisma },
     );
@@ -923,5 +945,115 @@ describe('google-calendar', () => {
     assert.strictEqual(shiftJstDateString('2026-12-01', -1), '2026-11-30');
     assert.strictEqual(shiftJstDateString('2026-12-31', 1), '2027-01-01');
     assert.deepEqual(sortCalendarEvents(null), []);
+  });
+
+  it('should mark exact title and time match as isExactMatch and never miss it behind 3 earlier keyword matches', async () => {
+    const fakeCalendar = {
+      events: {
+        list: mock.fn(async () => ({
+          data: {
+            items: [
+              {
+                id: 'kw-1',
+                summary: 'ラーメン 準備1',
+                start: { dateTime: '2026-12-23T10:00:00+09:00' },
+                end: { dateTime: '2026-12-23T11:00:00+09:00' },
+              },
+              {
+                id: 'kw-2',
+                summary: 'ラーメン 準備2',
+                start: { dateTime: '2026-12-24T10:00:00+09:00' },
+                end: { dateTime: '2026-12-24T11:00:00+09:00' },
+              },
+              {
+                id: 'kw-3',
+                summary: 'ラーメン 準備3',
+                start: { dateTime: '2026-12-24T15:00:00+09:00' },
+                end: { dateTime: '2026-12-24T16:00:00+09:00' },
+              },
+              {
+                id: 'exact-1',
+                summary: '丸源ラーメン',
+                start: { dateTime: '2026-12-25T19:00:00+09:00' },
+                end: { dateTime: '2026-12-25T20:00:00+09:00' },
+                htmlLink: 'https://calendar.google.com/event?eid=exact-1',
+              },
+            ],
+          },
+        })),
+      },
+    };
+
+    const similar = await findSimilarEvents(
+      'T100',
+      {
+        title: '丸源ラーメン',
+        allDay: false,
+        startDateTime: '2026-12-25T19:00:00+09:00',
+        endDateTime: '2026-12-25T20:00:00+09:00',
+        keywords: ['ラーメン'],
+      },
+      { calendarClient: fakeCalendar, googleCalendarId: 'cal@group.calendar.google.com' },
+    );
+
+    assert.strictEqual(similar.length, 3);
+    assert.strictEqual(similar[0].id, 'exact-1');
+    assert.strictEqual(similar[0].isExactMatch, true);
+    assert.strictEqual(similar[1].isExactMatch, false);
+  });
+
+  it('should convert inclusive endDate to exclusive (+1 day) for multi-day all-day events', () => {
+    const resource = buildGoogleEventResource({
+      title: '冬休み合宿',
+      allDay: true,
+      date: '2026-12-20',
+      endDate: '2026-12-25',
+    });
+
+    assert.deepEqual(resource.start, { date: '2026-12-20' });
+    assert.deepEqual(resource.end, { date: '2026-12-26' });
+  });
+
+  it('should detect exact match and mid-range overlap for multi-day all-day events', async () => {
+    const fakeCalendar = {
+      events: {
+        list: mock.fn(async () => ({
+          data: {
+            items: [
+              {
+                id: 'multi-exact',
+                summary: '冬休み合宿',
+                start: { date: '2026-12-20' },
+                end: { date: '2026-12-26' },
+              },
+              {
+                id: 'mid-event',
+                summary: '別会議',
+                start: { dateTime: '2026-12-22T10:00:00+09:00' },
+                end: { dateTime: '2026-12-22T11:00:00+09:00' },
+              },
+            ],
+          },
+        })),
+      },
+    };
+
+    const similar = await findSimilarEvents(
+      'T100',
+      {
+        title: '冬休み合宿',
+        allDay: true,
+        date: '2026-12-20',
+        endDate: '2026-12-25',
+      },
+      { calendarClient: fakeCalendar, googleCalendarId: 'cal@group.calendar.google.com' },
+    );
+
+    assert.strictEqual(similar.length, 2);
+    assert.strictEqual(similar[0].id, 'multi-exact');
+    assert.strictEqual(similar[0].isExactMatch, true);
+    assert.strictEqual(similar[1].id, 'mid-event');
+    assert.strictEqual(similar[1].isExactMatch, false);
+    assert.strictEqual(similar[1].isTimeOverlap, true);
   });
 });
