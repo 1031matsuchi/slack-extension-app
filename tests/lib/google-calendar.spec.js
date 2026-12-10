@@ -9,11 +9,16 @@ import {
   extractKeywordsFromTitle,
   fetchCalendarInfo,
   findSimilarEvents,
+  formatJstDateString,
+  getEventsForDateByCalendarIds,
   getRegistrationCalendars,
+  getReminderCalendars,
   getUpcomingEvents,
   getWorkspaceCalendarRows,
   insertEvent,
   resolveGoogleApiTimeoutMs,
+  shiftJstDateString,
+  sortCalendarEvents,
   upsertWorkspaceCalendar,
 } from '../../lib/google-calendar.js';
 
@@ -610,7 +615,13 @@ describe('google-calendar', () => {
     };
 
     assert.deepEqual(await getWorkspaceCalendarRows('T100', fakePrisma), [
-      { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: true },
+      {
+        googleCalendarId: 'cal-a@group.calendar.google.com',
+        label: '全体行事',
+        isDefault: true,
+        isRegistrationTarget: true,
+        isReminderTarget: true,
+      },
     ]);
     // 管理画面用の行取得では従来の単一設定は見に行かない
     assert.strictEqual(fakePrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
@@ -729,7 +740,13 @@ describe('google-calendar', () => {
     const calendars = await getRegistrationCalendars('T100', fakePrisma);
 
     assert.deepEqual(calendars, [
-      { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
+      {
+        googleCalendarId: 'shared@group.calendar.google.com',
+        label: '全体行事',
+        isDefault: true,
+        isRegistrationTarget: true,
+        isReminderTarget: true,
+      },
     ]);
   });
 
@@ -786,6 +803,148 @@ describe('google-calendar', () => {
     await assert.rejects(() => fetchCalendarInfo('mine@group.calendar.google.com', { env: {} }), {
       message: 'Google サービスアカウント認証情報が設定されていません。',
     });
+  });
+
+  it('should persist purpose flags in upsertWorkspaceCalendar and filter by purpose', async () => {
+    const fakePrisma = {
+      workspaceCalendar: {
+        updateMany: mock.fn(async () => ({ count: 0 })),
+        upsert: mock.fn(async (params) => ({ id: 10, ...params.create })),
+        findMany: mock.fn(async () => [
+          {
+            googleCalendarId: 'reg-only@group.calendar.google.com',
+            label: '予定追加専用',
+            isDefault: false,
+            isRegistrationTarget: true,
+            isReminderTarget: false,
+          },
+          {
+            googleCalendarId: 'rem-only@group.calendar.google.com',
+            label: 'リマインド専用',
+            isDefault: false,
+            isRegistrationTarget: false,
+            isReminderTarget: true,
+          },
+        ]),
+      },
+    };
+
+    const saved = await upsertWorkspaceCalendar(
+      'T100',
+      {
+        googleCalendarId: 'rem-only@group.calendar.google.com',
+        label: 'リマインド専用',
+        isDefault: false,
+        isRegistrationTarget: false,
+        isReminderTarget: true,
+      },
+      fakePrisma,
+    );
+    assert.strictEqual(saved.isRegistrationTarget, false);
+    assert.strictEqual(saved.isReminderTarget, true);
+
+    const regCalendars = await getRegistrationCalendars('T100', fakePrisma);
+    assert.deepEqual(
+      regCalendars.map((c) => c.googleCalendarId),
+      ['reg-only@group.calendar.google.com'],
+    );
+
+    const remCalendars = await getReminderCalendars('T100', fakePrisma);
+    assert.deepEqual(
+      remCalendars.map((c) => c.googleCalendarId),
+      ['rem-only@group.calendar.google.com'],
+    );
+  });
+
+  it('should fall back to legacy WorkspaceCalendarConfig in getReminderCalendars only when no shared calendar rows exist', async () => {
+    const emptyRowsPrisma = {
+      workspaceCalendar: { findMany: mock.fn(async () => []) },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'legacy@group.calendar.google.com',
+        })),
+      },
+    };
+    const fallback = await getReminderCalendars('T100', emptyRowsPrisma);
+    assert.strictEqual(fallback.length, 1);
+    assert.strictEqual(fallback[0].googleCalendarId, 'legacy@group.calendar.google.com');
+
+    // 共有カレンダー行が存在して全件リマインド OFF の場合は旧設定へフォールバックしない
+    const allOffPrisma = {
+      workspaceCalendar: {
+        findMany: mock.fn(async () => [
+          {
+            googleCalendarId: 'off@group.calendar.google.com',
+            label: '通知なし',
+            isDefault: false,
+            isRegistrationTarget: true,
+            isReminderTarget: false,
+          },
+        ]),
+      },
+      workspaceCalendarConfig: {
+        findUnique: mock.fn(async () => ({
+          workspaceId: 'T100',
+          googleCalendarId: 'legacy@group.calendar.google.com',
+        })),
+      },
+    };
+    const allOffResult = await getReminderCalendars('T100', allOffPrisma);
+    assert.deepEqual(allOffResult, []);
+    assert.strictEqual(allOffPrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
+  });
+
+  it('should aggregate events across multiple calendars, sort all-day first then by startTime, and isolate single calendar failures', async () => {
+    const listMock = mock.fn(async ({ calendarId }) => {
+      if (calendarId === 'broken@group.calendar.google.com') {
+        const err = new Error('Not Found');
+        err.code = 404;
+        throw err;
+      }
+      if (calendarId === 'cal-1@group.calendar.google.com') {
+        return {
+          data: {
+            items: [
+              { id: 'e2', summary: '午後会議', start: { dateTime: '2026-12-08T14:00:00+09:00' } },
+              { id: 'e1', summary: '創立記念日', start: { date: '2026-12-08' } },
+            ],
+          },
+        };
+      }
+      return {
+        data: {
+          items: [{ id: 'e3', summary: '朝礼', start: { dateTime: '2026-12-08T08:30:00+09:00' } }],
+        },
+      };
+    });
+
+    const result = await getEventsForDateByCalendarIds(
+      [
+        { googleCalendarId: 'cal-1@group.calendar.google.com', label: '全体行事' },
+        { googleCalendarId: 'broken@group.calendar.google.com', label: '権限切れ' },
+        { googleCalendarId: 'cal-2@group.calendar.google.com', label: '職員室' },
+      ],
+      '2026-12-08',
+      { calendarClient: { events: { list: listMock } } },
+    );
+
+    assert.strictEqual(result.errors.length, 1);
+    assert.strictEqual(result.errors[0].label, '権限切れ');
+    assert.deepEqual(
+      result.events.map((e) => `${e.summary}:${e.calendarLabel}`),
+      ['創立記念日:全体行事', '朝礼:職員室', '午後会議:全体行事'],
+    );
+  });
+
+  it('should format and shift JST dates accurately across month boundaries', () => {
+    assert.strictEqual(formatJstDateString('2026-12-08'), '2026-12-08');
+    assert.strictEqual(formatJstDateString('2026-12-08T16:00:00Z'), '2026-12-09');
+    assert.throws(() => formatJstDateString('2026年12月9日（水）'), /無効な日付が指定されました/);
+    assert.throws(() => formatJstDateString(new Date('invalid')), /無効な日付が指定されました/);
+    assert.strictEqual(shiftJstDateString('2026-12-01', -1), '2026-11-30');
+    assert.strictEqual(shiftJstDateString('2026-12-31', 1), '2027-01-01');
+    assert.deepEqual(sortCalendarEvents(null), []);
   });
 
   it('should mark exact title and time match as isExactMatch and never miss it behind 3 earlier keyword matches', async () => {

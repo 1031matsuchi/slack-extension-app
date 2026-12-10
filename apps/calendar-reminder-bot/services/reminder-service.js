@@ -1,277 +1,210 @@
-import { getUpcomingEvents, getWorkspaceCalendarRows } from '../../../lib/google-calendar.js';
+import {
+  formatJstDateString,
+  getEventsForDateByCalendarIds,
+  getReminderCalendars,
+  shiftJstDateString,
+  sortCalendarEvents,
+} from '../../../lib/google-calendar.js';
 import { prisma } from '../../../lib/prisma.js';
 
-const DEFAULT_TIMEZONE = 'Asia/Tokyo';
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const JST_TIMEZONE = 'Asia/Tokyo';
+const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土'];
 
 /**
- * Date または日付文字列を安全に Date オブジェクトへ変換する
- *
- * @param {Date | string} [value=new Date()] - 変換対象の日時
- * @returns {Date} 変換後の Date オブジェクト
+ * リマインド配信スロットの定数定義（スペルミス防止のため文字列リテラル直書きを避ける）
+ * - MORNING: 朝配信（当日分）
+ * - EVENING: 夕方配信（翌日分）
  */
-const toDateObject = (value = new Date()) => (value instanceof Date ? value : new Date(value));
+export const REMINDER_SLOT = Object.freeze({
+  MORNING: 'morning',
+  EVENING: 'evening',
+});
 
 /**
- * 指定日時に日数を加算した新しい Date オブジェクトを返す（翌日分の算出用）
+ * 日付文字列から JST基準の日付メタデータ（曜日・土日判定）を返す
  *
- * @param {Date | string} baseDate - 基準日時
- * @param {number} days - 加算する日数
- * @returns {Date} 加算後の Date オブジェクト
+ * @param {string} dateStr - 'YYYY-MM-DD' 形式の日付文字列
+ * @returns {{ targetDateStr: string, dayOfWeek: number, isWeekend: boolean }}
  */
-const addDays = (baseDate, days) => new Date(toDateObject(baseDate).getTime() + days * MS_PER_DAY);
-
-/**
- * 日時を JST 基準の「MM/DD」形式へ変換する（リマインド見出し用）
- * Render 等のサーバーは UTC で動作するため、必ず Asia/Tokyo を明示する
- *
- * @param {Date | string} date - 対象日時
- * @returns {string} MM/DD 形式の文字列（例: 12/08）
- */
-const formatJstMonthDay = (date) => {
-  const parts = new Intl.DateTimeFormat('ja-JP', {
-    timeZone: DEFAULT_TIMEZONE,
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(toDateObject(date));
-  const month = parts.find((part) => part.type === 'month')?.value ?? '';
-  const day = parts.find((part) => part.type === 'day')?.value ?? '';
-  return `${month}/${day}`;
+const buildDateMeta = (dateStr) => {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  const dayOfWeek = utcDate.getUTCDay();
+  return {
+    targetDateStr: dateStr,
+    dayOfWeek,
+    isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
+  };
 };
 
 /**
- * ISO 8601 日時文字列を JST 基準の「HH:MM」形式へ変換する
+ * 'YYYY-MM-DD' 形式の日付文字列を日本語の表示用文字列（例: '2026年12月9日（水）'）へ整形する
+ * 表示ロジックを日付計算（buildDateMeta）から分離し、表示のタイミングで呼び出す
  *
- * @param {string} dateTime - ISO 8601 日時文字列
- * @returns {string} HH:MM 形式の文字列（不正値の場合は空文字）
+ * @param {string} dateStr - 'YYYY-MM-DD' 形式の日付文字列
+ * @returns {string} 日本語の表示用日付文字列
  */
-const formatJstTime = (dateTime) => {
-  if (!dateTime || typeof dateTime !== 'string') {
+export function formatJapaneseDate(dateStr) {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const { dayOfWeek } = buildDateMeta(dateStr);
+  const weekdayLabel = WEEKDAY_LABELS[dayOfWeek];
+  return `${year}年${month}月${day}日（${weekdayLabel}）`;
+}
+
+/**
+ * ISO8601日時文字列をJST基準のHH:MM形式へ変換する
+ *
+ * @param {string | undefined} dateTimeStr - ISO 8601 日時文字列
+ * @returns {string} 'HH:MM' 形式の時刻（変換不可時は空文字）
+ */
+const formatJstTime = (dateTimeStr) => {
+  if (!dateTimeStr) {
     return '';
   }
-  const parsed = new Date(dateTime);
-  if (Number.isNaN(parsed.getTime())) {
+  const date = new Date(dateTimeStr);
+  if (Number.isNaN(date.getTime())) {
     return '';
   }
   return new Intl.DateTimeFormat('ja-JP', {
-    timeZone: DEFAULT_TIMEZONE,
+    timeZone: JST_TIMEZONE,
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  }).format(parsed);
+  }).format(date);
 };
 
 /**
- * Google Calendar イベントの表示用時刻ラベル（「終日」または「HH:MM〜HH:MM」）を組み立てる
+ * 現在日時をもとにリマインドすべき日付のメタデータを返す。
  *
- * @param {object} event - Google Calendar イベントオブジェクト
- * @returns {string} 表示用時刻ラベル（時刻情報が無い場合は空文字）
+ * 現在が午前の場合は当日分、午後の場合は翌日分を返す。
+ *
+ * @param {Date | string} [now=new Date()] - 基準となる現在日時
+ * @param {'morning' | 'evening' | null} [slot=null] - 明示指定スロット（クエリパラメータ等）
+ * @returns {{ slot: 'morning' | 'evening', isTomorrow: boolean, targetDateStr: string, dayOfWeek: number, isWeekend: boolean }}
  */
-const formatEventTimeRange = (event) => {
-  const startDateTime = event?.start?.dateTime;
-  const endDateTime = event?.end?.dateTime;
+export function resolveReminderTargetDate(now = new Date(), slot = null) {
+  // 現在日時を日本時間にして取り出す
+  const baseDate = now instanceof Date ? now : new Date(now);
+  const todayJst = formatJstDateString(baseDate);
 
-  if (startDateTime) {
-    const startText = formatJstTime(startDateTime);
-    const endText = formatJstTime(endDateTime);
-    if (startText && endText) {
-      return `${startText}〜${endText}`;
-    }
-    return startText;
-  }
+  // 時分秒の時を日本時間にして取り出す
+  const jstHour =
+    Number(
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: JST_TIMEZONE,
+        hour: '2-digit',
+        hour12: false,
+      }).format(baseDate),
+    ) % 24;
 
-  // start.date のみを持つイベントは Google Calendar 仕様上の終日予定
-  if (event?.start?.date) {
-    return '終日';
-  }
+  const resolvedSlot =
+    slot === REMINDER_SLOT.MORNING || slot === REMINDER_SLOT.EVENING
+      ? slot
+      : jstHour < 12
+        ? REMINDER_SLOT.MORNING
+        : REMINDER_SLOT.EVENING;
+  // 現在日時が午後の場合は翌日分の予定を通知する
+  const isTomorrow = resolvedSlot === REMINDER_SLOT.EVENING;
+  const targetDateStr = isTomorrow ? shiftJstDateString(todayJst, 1) : todayJst;
 
-  return '';
-};
+  return {
+    slot: resolvedSlot,
+    isTomorrow,
+    ...buildDateMeta(targetDateStr),
+  };
+}
 
 /**
- * 複数カレンダーから集めた予定を「終日予定を先頭 → 開始時刻の昇順」に並べ替える
+ * リマインド通知を送信すべきかどうかを判定する
+ * - 予定が1件以上ある場合: 曜日を問わず常に通知する（true）
+ * - 予定が0件の場合: 対象日が平日（月〜金）なら通知（true）、土日なら無通知（false）
  *
- * @param {Array<object>} events - Google Calendar イベント配列
- * @returns {Array<object>} 並べ替え済みのイベント配列
+ * @param {Array<object>} events - 対象日の集約予定配列
+ * @param {boolean} isWeekend - 対象日が土曜日または日曜日かどうか
+ * @returns {boolean} 通知を送信する場合は true、無通知スキップする場合は false
  */
-const sortEventsByStart = (events) =>
-  [...events].sort((a, b) => {
-    const aIsAllDay = Boolean(a?.start?.date && !a?.start?.dateTime);
-    const bIsAllDay = Boolean(b?.start?.date && !b?.start?.dateTime);
-    if (aIsAllDay !== bIsAllDay) {
-      return aIsAllDay ? -1 : 1;
-    }
-
-    const aTime = Date.parse(a?.start?.dateTime ?? a?.start?.date ?? '');
-    const bTime = Date.parse(b?.start?.dateTime ?? b?.start?.date ?? '');
-    if (Number.isNaN(aTime) && Number.isNaN(bTime)) {
-      return 0;
-    }
-    if (Number.isNaN(aTime)) {
-      return 1;
-    }
-    if (Number.isNaN(bTime)) {
-      return -1;
-    }
-    return aTime - bTime;
-  });
+export function shouldSendReminder(events, isWeekend) {
+  const hasEvents = Array.isArray(events) && events.length > 0;
+  if (hasEvents) {
+    return true;
+  }
+  return !isWeekend;
+}
 
 /**
- * 1日分の予定一覧を Slack 投稿用のシンプル表示テキストへ変換する
- * App Home の「📅 今日の予定を今すぐ確認」ボタンからも共通利用される
+ * 予定一覧をSlack投稿用テキストへ整形する
+ * 終日予定 → 時間指定予定（開始時刻昇順）にソートし、時刻・タイトル・場所を表示する
  *
  * @param {Array<object>} events - Google Calendar イベント配列
- * @param {Date | string} [targetDate] - 見出しに表示する対象日（省略時は見出しなし）
- * @param {object} [options={}] - 表示オプション
- * @param {string} [options.label='本日'] - 見出し・0件メッセージに使う日付ラベル（例: '本日', '明日'）
+ * @param {object | Date | string} [optionsOrDate={}] - 整形オプション（{ targetDateStr(YYYY-MM-DD), isTomorrow(翌日分の予定を通知するかのbool) }）または Date/日付文字列
  * @returns {string} Slack 投稿用テキスト
  */
-export function formatReminderMessage(events, targetDate, options = {}) {
-  const label = options.label ?? '本日';
-  const header = targetDate ? `📅 ${label}（${formatJstMonthDay(targetDate)}）の予定` : '';
+export function formatReminderMessage(events, optionsOrDate = {}) {
+  let isTomorrow = false;
+  let targetDateStr = '';
 
-  if (!Array.isArray(events) || events.length === 0) {
-    const emptyLine = `${label}の予定はありません。`;
-    return header ? `${header}\n${emptyLine}` : emptyLine;
+  if (optionsOrDate instanceof Date || typeof optionsOrDate === 'string') {
+    try {
+      targetDateStr = formatJstDateString(optionsOrDate);
+    } catch {
+      // 無効な Date や解釈できない文字列の場合は日付表示を省略する
+    }
+  } else if (optionsOrDate && typeof optionsOrDate === 'object') {
+    isTomorrow = Boolean(optionsOrDate.isTomorrow);
+    if (optionsOrDate.targetDateStr) {
+      targetDateStr = optionsOrDate.targetDateStr;
+    }
   }
 
-  const lines = sortEventsByStart(events).map((event) => {
-    const timeLabel = formatEventTimeRange(event);
+  const displayDateStr = targetDateStr ? formatJapaneseDate(targetDateStr) : '';
+  const dayLabel = isTomorrow ? '明日' : '本日';
+  const header = displayDateStr ? `📅 *${dayLabel}の予定（${displayDateStr}）*` : `📅 *${dayLabel}の予定*`;
+
+  const sortedEvents = sortCalendarEvents(events);
+  if (sortedEvents.length === 0) {
+    return `${header}\n${dayLabel}の予定はありません。`;
+  }
+
+  const lines = sortedEvents.map((event) => {
+    const isAllDay = Boolean(event?.start?.date && !event?.start?.dateTime);
+    const timeLabel = isAllDay
+      ? '【終日】'
+      : `${formatJstTime(event?.start?.dateTime)}${event?.end?.dateTime ? `〜${formatJstTime(event.end.dateTime)}` : ''}`;
     const title = event?.summary || '(タイトルなし)';
-    return timeLabel ? `• ${timeLabel} ${title}` : `• ${title}`;
+    const locationTag = event?.location ? ` （場所: ${event.location}）` : '';
+    const prefix = timeLabel ? `${timeLabel} ` : '';
+    return `• ${prefix}${title}${locationTag}`;
   });
 
-  return header ? `${header}\n${lines.join('\n')}` : lines.join('\n');
+  return `${header}\n${lines.join('\n')}`;
 }
 
 /**
- * 当日＋翌日の2日分の予定をまとめて Slack 投稿用テキストへ変換する
- * 予定が0件の日もスキップせず「予定はありません。」と明示する
- *
- * @param {object} params - 2日分の予定データ
- * @param {Date | string} params.todayDate - 当日の基準日時
- * @param {Array<object>} params.todayEvents - 当日の予定配列
- * @param {Date | string} params.tomorrowDate - 翌日の基準日時
- * @param {Array<object>} params.tomorrowEvents - 翌日の予定配列
- * @returns {string} Slack 投稿用テキスト
- */
-export function formatTwoDayReminderMessage({ todayDate, todayEvents, tomorrowDate, tomorrowEvents }) {
-  const todaySection = formatReminderMessage(todayEvents, todayDate, { label: '本日' });
-  const tomorrowSection = formatReminderMessage(tomorrowEvents, tomorrowDate, { label: '明日' });
-  return `${todaySection}\n\n${tomorrowSection}`;
-}
-
-/**
- * リマインド対象とする Google カレンダーID 一覧を解決する
- * 新仕様の共有カレンダー（WorkspaceCalendar）を全件優先し、1件も無ければ旧単一設定へフォールバックする
- *
- * @param {string} workspaceId - Slack ワークスペースID
- * @param {string | null | undefined} fallbackCalendarId - 旧 WorkspaceCalendarConfig.googleCalendarId
- * @param {import('@prisma/client').PrismaClient} prismaClient - PrismaClient
- * @param {Function} getCalendarRowsFn - 共有カレンダー一覧取得関数（DI用）
- * @returns {Promise<Array<string>>} 対象とする Google カレンダーID の配列（重複排除済み）
- */
-export async function resolveReminderCalendarIds(
-  workspaceId,
-  fallbackCalendarId,
-  prismaClient,
-  getCalendarRowsFn = getWorkspaceCalendarRows,
-) {
-  const sharedRows = await getCalendarRowsFn(workspaceId, prismaClient);
-  const sharedIds = Array.isArray(sharedRows)
-    ? [...new Set(sharedRows.map((row) => row?.googleCalendarId?.trim()).filter(Boolean))]
-    : [];
-
-  if (sharedIds.length > 0) {
-    return sharedIds;
-  }
-
-  if (typeof fallbackCalendarId === 'string' && fallbackCalendarId.trim()) {
-    return [fallbackCalendarId.trim()];
-  }
-
-  return [];
-}
-
-/**
- * 複数の Google カレンダーから指定日の予定をまとめて取得する
- * 1つのカレンダー取得に失敗しても他カレンダーの予定を落とさないよう個別に隔離し、全件失敗時のみ例外を投げる
- *
- * @param {object} params - 取得パラメータ
- * @param {string} params.workspaceId - Slack ワークスペースID
- * @param {Array<string>} params.calendarIds - 取得対象の Google カレンダーID 一覧
- * @param {Date} params.targetDate - 取得対象日
- * @param {Function} params.getUpcomingEventsFn - 予定取得関数（DI用）
- * @param {object} [params.calendarClient] - Google Calendar クライアント（DI用）
- * @param {import('@prisma/client').PrismaClient} [params.prismaClient] - PrismaClient
- * @param {NodeJS.ProcessEnv} [params.env] - 環境変数
- * @returns {Promise<Array<object>>} 結合・時系列ソート済みの予定配列
- */
-async function fetchEventsAcrossCalendars({
-  workspaceId,
-  calendarIds,
-  targetDate,
-  getUpcomingEventsFn,
-  calendarClient,
-  prismaClient,
-  env,
-}) {
-  const results = await Promise.allSettled(
-    calendarIds.map((googleCalendarId) =>
-      getUpcomingEventsFn(workspaceId, targetDate, {
-        googleCalendarId,
-        calendarClient,
-        prismaClient,
-        env,
-      }),
-    ),
-  );
-
-  const collected = [];
-  let firstError = null;
-  let succeededCount = 0;
-
-  for (const result of results) {
-    if (result.status === 'fulfilled') {
-      succeededCount += 1;
-      if (Array.isArray(result.value)) {
-        collected.push(...result.value);
-      }
-    } else if (!firstError) {
-      firstError = result.reason;
-    }
-  }
-
-  // 全カレンダーの取得に失敗した場合だけエラーとして呼び出し元（ワークスペース単位の隔離）へ通知する
-  if (succeededCount === 0 && firstError) {
-    throw firstError;
-  }
-
-  return sortEventsByStart(collected);
-}
-
-/**
- * リマインド設定済みのワークスペースを対象に、当日＋翌日の予定配信を行う（Cron 実行用）
- * 1つのワークスペースで失敗しても他ワークスペースの処理を止めないよう個別に try...catch で隔離している
+ * リマインド通知先チャンネルが設定済みの全ワークスペースへ定時予定リマインドを配信する（Cron 実行用）
+ * 1つのワークスペースや1つのカレンダーでエラーが発生しても他ワークスペースの配信を止めないよう隔離する（Fault Isolation）
  *
  * @param {object} params - 実行パラメータ
  * @param {Function} params.postMessage - Slack 投稿用コールバック (workspaceId, channelId, text) => Promise<void>
+ * @param {Date | string} [params.now=new Date()] - 基準日時
+ * @param {'morning' | 'evening' | null} [params.slot=null] - 配信スロット（morning=当日, evening=翌日）
+ * @param {Date | string | null} [params.targetDate=null] - 対象日を直接固定する場合の日付（テスト・手動実行用）
  * @param {import('@prisma/client').PrismaClient | null} [params.prismaClient=prisma] - DI用 PrismaClient
  * @param {object} [params.calendarClient] - DI用 Google Calendar クライアント
- * @param {Date | string} [params.targetDate=new Date()] - 配信の基準日時（当日）
- * @param {NodeJS.ProcessEnv} [params.env=process.env] - 環境変数
- * @param {Function} [params.getUpcomingEventsFn=getUpcomingEvents] - 予定取得関数（テストDI用）
- * @param {Function} [params.getWorkspaceCalendarRowsFn=getWorkspaceCalendarRows] - 共有カレンダー取得関数（テストDI用）
- * @returns {Promise<{ total: number, succeeded: number, failed: number, errors: Array<object> }>}
+ * @param {NodeJS.ProcessEnv} [params.env=process.env] - DI用環境変数
+ * @param {Function} [params.getReminderCalendarsFn=getReminderCalendars] - DI用リマインド対象カレンダー取得関数
+ * @param {Function} [params.getEventsForDateByCalendarIdsFn=getEventsForDateByCalendarIds] - DI用複数カレンダー予定集約関数
+ * @returns {Promise<{ total: number, succeeded: number, skipped: number, failed: number, targetDate: string, isTomorrow: boolean, isWeekend: boolean, errors: Array<object> }>}
  */
 export async function sendDailyReminders({
   postMessage,
+  now = new Date(),
+  slot = null,
+  targetDate = null,
   prismaClient = prisma,
   calendarClient,
-  targetDate = new Date(),
   env = process.env,
-  getUpcomingEventsFn = getUpcomingEvents,
-  getWorkspaceCalendarRowsFn = getWorkspaceCalendarRows,
+  getReminderCalendarsFn = getReminderCalendars,
+  getEventsForDateByCalendarIdsFn = getEventsForDateByCalendarIds,
 } = {}) {
   if (!prismaClient) {
     throw new Error('DATABASE_URL が未設定のため、リマインド対象を取得できません。');
@@ -280,68 +213,62 @@ export async function sendDailyReminders({
     throw new Error('postMessage 関数が指定されていません。');
   }
 
-  // 共有カレンダー（WorkspaceCalendar）のみ設定しているワークスペースも対象に含めるため、
-  // 通知先チャンネル（reminderChannelId）が設定されている全ワークスペースを取得する
+  // targetDate が明示指定された場合はその日付を対象とし、通常時は now + slot から解決する
+  const targetInfo = targetDate
+    ? {
+        slot: slot ?? REMINDER_SLOT.MORNING,
+        isTomorrow: slot === REMINDER_SLOT.EVENING,
+        ...buildDateMeta(formatJstDateString(targetDate)),
+      }
+    : resolveReminderTargetDate(now, slot);
+
+  // 通知先チャンネルが設定済みの全ワークスペースを取得する（複数共有カレンダー対応のため googleCalendarId の有無は問わない）
   const configs = await prismaClient.workspaceCalendarConfig.findMany({
     where: {
       reminderChannelId: { not: null },
     },
   });
 
-  const todayDate = toDateObject(targetDate);
-  const tomorrowDate = addDays(todayDate, 1);
-
+  let succeeded = 0;
+  let skipped = 0;
   const errors = [];
+
   for (const config of configs) {
     try {
       if (!config.workspaceId) {
         throw new Error('workspaceId が設定されていません。');
       }
       if (!config.reminderChannelId) {
-        throw new Error('リマインド通知先チャンネルが設定されていません。');
+        skipped += 1;
+        continue;
       }
 
-      const calendarIds = await resolveReminderCalendarIds(
-        config.workspaceId,
-        config.googleCalendarId,
-        prismaClient,
-        getWorkspaceCalendarRowsFn,
+      const reminderCalendars = await getReminderCalendarsFn(config.workspaceId, prismaClient);
+      if (reminderCalendars.length === 0) {
+        skipped += 1;
+        continue;
+      }
+
+      const { events, errors: calendarErrors } = await getEventsForDateByCalendarIdsFn(
+        reminderCalendars,
+        targetInfo.targetDateStr,
+        { calendarClient, env },
       );
 
-      if (calendarIds.length === 0) {
-        throw new Error('リマインド対象の Google カレンダーが設定されていません。');
+      // 対象カレンダーすべてが失敗し予定が 0 件だった場合はエラーとして記録する
+      if (calendarErrors.length === reminderCalendars.length && events.length === 0) {
+        throw new Error(calendarErrors.map((err) => `${err.label}: ${err.message}`).join(' / '));
       }
 
-      // 当日分と翌日分を並行取得して待ち時間を短縮する
-      const [todayEvents, tomorrowEvents] = await Promise.all([
-        fetchEventsAcrossCalendars({
-          workspaceId: config.workspaceId,
-          calendarIds,
-          targetDate: todayDate,
-          getUpcomingEventsFn,
-          calendarClient,
-          prismaClient,
-          env,
-        }),
-        fetchEventsAcrossCalendars({
-          workspaceId: config.workspaceId,
-          calendarIds,
-          targetDate: tomorrowDate,
-          getUpcomingEventsFn,
-          calendarClient,
-          prismaClient,
-          env,
-        }),
-      ]);
+      // 土日 0 件無通知ルールの判定（REM-06）
+      if (!shouldSendReminder(events, targetInfo.isWeekend)) {
+        skipped += 1;
+        continue;
+      }
 
-      const text = formatTwoDayReminderMessage({
-        todayDate,
-        todayEvents,
-        tomorrowDate,
-        tomorrowEvents,
-      });
-
+      const text = formatReminderMessage(events, targetInfo);
       await postMessage(config.workspaceId, config.reminderChannelId, text);
+      succeeded += 1;
     } catch (error) {
       errors.push({
         workspaceId: config.workspaceId,
@@ -352,8 +279,12 @@ export async function sendDailyReminders({
 
   return {
     total: configs.length,
-    succeeded: configs.length - errors.length,
+    succeeded,
+    skipped,
     failed: errors.length,
+    targetDate: targetInfo.targetDateStr,
+    isTomorrow: targetInfo.isTomorrow,
+    isWeekend: targetInfo.isWeekend,
     errors,
   };
 }
