@@ -568,6 +568,7 @@ function extractEventsWithGemini(inputData, apiKey) {
     '- 【重要】表の一番下の欄（各月の最終日・31日行より下にある、具体的な日付セルと紐づいていない「・〇〇」のような箇条書きメモ・月内補足・欄外備考行）はカレンダー登録対象外のため絶対に抽出しないこと。',
     '- 日付列に年が明記されている場合（例: "2028-04-01"）はその年をそのまま使用し、年が省略されている場合（例: "4/8"）のみ原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
     '- 複数日にわたる長期の予定（例: "(～7/21)"、夏休み・冬休み・春休み・定期考査・実習・研修など）は、開始日（startDate）から終了日（endDate）までの期間として正確に抽出すること。',
+    '- 【重要】「情報技術者 科目A免除(1/2)」のように括弧内に「～」「〜」「-」などの期間記号が付いていない「(数字/数字)」表記は、日付（1月2日など）ではなく「回数（例: 全2回中の1回目）」として扱い、title にそのまま残してその行の日付だけの単日予定（startDate = endDate）として抽出すること。「(～5/26)」のように「～」「〜」等が付いている場合だけを終了日（期間）として扱うこと。',
     '- 1つのセル内に改行や「・」区切りで複数行事が書かれている場合は個別の予定に分け、タイトルが空のセルや見出し行（「年間行事予定」「月」「行事」など）は除外すること。',
     '- 必ず以下の JSON 配列形式のみを出力すること。',
     '',
@@ -690,7 +691,8 @@ function extractEventsWithGemini(inputData, apiKey) {
   }
 
   // AI がプロンプトの除外指示をすり抜けて表最下部の「・〇〇」メモ欄を拾った場合に備え、後処理でも安全に除外する
-  const filteredEvents = filterExcludedBottomMemoEvents(rawList);
+  // また、「(1/2)」など「～」の付かない回数表記を AI が終了日（1月2日等）と誤認した場合も単日予定へ補正する
+  const filteredEvents = normalizeCountNotationEvents(filterExcludedBottomMemoEvents(rawList));
 
   return {
     csvText:
@@ -699,6 +701,35 @@ function extractEventsWithGemini(inputData, apiKey) {
         : buildCsvFromEvents(filteredEvents),
     events: filteredEvents
   };
+}
+
+/**
+ * 「～」等の期間記号が付いていない「(1/2)」「(2/2)」のような括弧表記を
+ * AI が誤って終了日（1月2日・2月2日等）と解釈した場合に、元の開始日の単日予定へ補正する
+ *
+ * @param {Array<Object>} events - 予定配列
+ * @returns {Array<Object>} 回数表記の誤認を補正した予定配列
+ */
+function normalizeCountNotationEvents(events) {
+  return (events || []).map(function (ev) {
+    if (!ev || typeof ev.title !== 'string') return ev;
+    // 先頭に「～」「〜」「~」「-」等が付かない純粋な (M/D) / （M/D） パターンだけを回数候補とみなす
+    const countMatch = /[（(]\s*(\d{1,2})\s*\/\s*(\d{1,2})\s*[)）]/.exec(ev.title);
+    if (!countMatch || !ev.startDate || !ev.endDate || ev.startDate === ev.endDate) {
+      return ev;
+    }
+
+    const parsedEnd = parseYmdDate(ev.endDate);
+    if (!parsedEnd) return ev;
+
+    const endMonth = parsedEnd.getMonth() + 1;
+    const endDay = parsedEnd.getDate();
+    if (endMonth === Number(countMatch[1]) && endDay === Number(countMatch[2])) {
+      // 「～」なしで endDate が括弧内の数字（M/D）と一致しているため、AI の日付誤認と判断して単日へ戻す
+      return Object.assign({}, ev, { endDate: ev.startDate });
+    }
+    return ev;
+  });
 }
 
 /**
