@@ -12,8 +12,20 @@ export const TRIGGER_REACTIONS = ['calendar', 'date', 'tear_off_calendar', 'spir
 /** 登録完了時に元メッセージへ付与するリアクション名（✅） */
 export const COMPLETED_REACTION = 'white_check_mark';
 
-/** カレンダー選択ボタンの action_id */
+/** 読み込み中を示すために元メッセージへ一時付与するリアクション名（👀） */
+export const LOADING_REACTION = 'eyes';
+
+/** AI 解析・登録処理中にスレッドへ仮表示する読み込み中メッセージ */
+export const LOADING_MESSAGE_TEXT = '⏳ 予定を読み込み中です...';
+
+/** カレンダー選択ボタンの action_id（旧単一ボタン互換用） */
 export const ACTION_SELECT_CALENDAR = 'select_calendar_for_registration';
+/** 複数カレンダー選択チェックボックスの block_id */
+export const BLOCK_CALENDAR_SELECT = 'calendar_select_block';
+/** 複数カレンダー選択チェックボックスの action_id */
+export const INPUT_CALENDAR_SELECT = 'calendar_select_checkboxes';
+/** 複数カレンダー登録確定ボタンの action_id */
+export const ACTION_SUBMIT_CALENDARS = 'submit_selected_calendars';
 /** 予定削除ボタンの action_id */
 export const ACTION_DELETE_EVENT = 'delete_registered_event';
 /** 予定の削除依頼ボタンの action_id */
@@ -100,6 +112,128 @@ const postThreadReply = async (client, channelId, messageTs, text, logger) => {
     await client.chat.postMessage({ channel: channelId, thread_ts: messageTs, text });
   } catch (error) {
     logger?.warn?.(`スレッド返信に失敗しました: ${error.message}`);
+  }
+};
+
+/**
+ * 読み込み中インジケーターを開始する（元メッセージへの 👀 付与 ＋ スレッドへの仮メッセージ投稿）
+ * どちらも補助表示のため、失敗してもメインの予定登録処理は止めない
+ *
+ * @param {object} params - Slack 送信パラメータ
+ * @param {object} params.client - Slack WebClient
+ * @param {string} params.channelId - チャンネルID
+ * @param {string} params.messageTs - 元メッセージのタイムスタンプ
+ * @param {object} [params.logger] - ロガー
+ * @returns {Promise<{ loadingMessageTs: string | null, hasLoadingReaction: boolean }>}
+ */
+const startLoadingIndicator = async ({ client, channelId, messageTs, logger }) => {
+  const [reactionAdded, postedMessage] = await Promise.all([
+    (async () => {
+      try {
+        await client.reactions.add({ channel: channelId, timestamp: messageTs, name: LOADING_REACTION });
+        return true;
+      } catch (error) {
+        logger?.warn?.(`👀 リアクションの付与に失敗しました: ${error.message}`);
+        return false;
+      }
+    })(),
+    (async () => {
+      try {
+        return await client.chat.postMessage({
+          channel: channelId,
+          thread_ts: messageTs,
+          text: LOADING_MESSAGE_TEXT,
+        });
+      } catch (error) {
+        logger?.warn?.(`読み込み中メッセージの投稿に失敗しました: ${error.message}`);
+        return null;
+      }
+    })(),
+  ]);
+
+  return {
+    loadingMessageTs: postedMessage?.ts ?? null,
+    hasLoadingReaction: reactionAdded,
+  };
+};
+
+/**
+ * 仮投稿した読み込み中メッセージを本番メッセージへ差し替える（chat.update）
+ * 仮メッセージが無い場合や更新に失敗した場合は、通常のスレッド返信（chat.postMessage）へフォールバックする
+ *
+ * @param {object} params - 送信パラメータ
+ * @param {object} params.client - Slack WebClient
+ * @param {string} params.channelId - チャンネルID
+ * @param {string} params.messageTs - スレッドの親メッセージ ts
+ * @param {string | null} [params.loadingMessageTs] - 差し替え対象の仮メッセージ ts
+ * @param {string} params.text - 投稿テキスト
+ * @param {Array<object>} [params.blocks] - Block Kit の blocks（任意）
+ * @param {object} [params.logger] - ロガー
+ * @param {boolean} [params.throwOnError=false] - true のとき最終的な投稿失敗を呼び出し元へ投げる
+ * @returns {Promise<void>}
+ */
+const replyOrUpdateLoading = async ({
+  client,
+  channelId,
+  messageTs,
+  loadingMessageTs,
+  text,
+  blocks,
+  logger,
+  throwOnError = false,
+}) => {
+  if (loadingMessageTs && typeof client?.chat?.update === 'function') {
+    try {
+      await client.chat.update({
+        channel: channelId,
+        ts: loadingMessageTs,
+        text,
+        ...(blocks ? { blocks } : {}),
+        unfurl_links: false,
+        unfurl_media: false,
+      });
+      return;
+    } catch (error) {
+      logger?.warn?.(`読み込み中メッセージの更新に失敗したため新規投稿します: ${error.message}`);
+    }
+  }
+
+  try {
+    await client.chat.postMessage({
+      channel: channelId,
+      thread_ts: messageTs,
+      text,
+      ...(blocks ? { blocks } : {}),
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+  } catch (error) {
+    if (throwOnError) {
+      throw error;
+    }
+    logger?.warn?.(`スレッド返信に失敗しました: ${error.message}`);
+  }
+};
+
+/**
+ * 読み込み中インジケーター（👀 リアクション）を解除する（finally 用・失敗しても例外を投げない）
+ *
+ * @param {object} params - 解除パラメータ
+ * @param {object} params.client - Slack WebClient
+ * @param {string} params.channelId - チャンネルID
+ * @param {string} params.messageTs - 元メッセージのタイムスタンプ
+ * @param {boolean} params.hasLoadingReaction - 👀 を付与したかどうか
+ * @param {object} [params.logger] - ロガー
+ * @returns {Promise<void>}
+ */
+const clearLoadingReaction = async ({ client, channelId, messageTs, hasLoadingReaction, logger }) => {
+  if (!hasLoadingReaction || typeof client?.reactions?.remove !== 'function') {
+    return;
+  }
+  try {
+    await client.reactions.remove({ channel: channelId, timestamp: messageTs, name: LOADING_REACTION });
+  } catch (error) {
+    logger?.warn?.(`👀 リアクションの解除に失敗しました: ${error.message}`);
   }
 };
 
@@ -269,7 +403,8 @@ export const parseActionValue = (value) => {
 };
 
 /**
- * カレンダー選択用の Block Kit を構築する
+ * 複数カレンダー選択用の Block Kit を構築する（チェックボックス＋登録ボタン）
+ * 10件以下は一覧性の高いチェックボックス、11件以上は Slack 上限（10件）に合わせて複数選択プルダウンにする
  *
  * @param {object} event - 正規化された予定データ
  * @param {Array<object>} calendars - 選択肢のカレンダー一覧
@@ -277,22 +412,50 @@ export const parseActionValue = (value) => {
  * @returns {Array<object>} Block Kit の blocks
  */
 const buildCalendarSelectBlocks = (event, calendars, base) => {
-  const elements = calendars.map((calendar) => ({
-    type: 'button',
-    text: { type: 'plain_text', text: calendar.label, emoji: true },
-    action_id: ACTION_SELECT_CALENDAR,
-    value: buildActionValue({ ...base, kind: 'select-calendar', calendarId: calendar.googleCalendarId }),
+  const options = calendars.slice(0, 100).map((calendar) => ({
+    text: { type: 'plain_text', text: String(calendar.label ?? '').slice(0, 75), emoji: true },
+    value: calendar.googleCalendarId,
   }));
+
+  const selectorElement =
+    options.length <= 10
+      ? {
+          type: 'checkboxes',
+          action_id: INPUT_CALENDAR_SELECT,
+          options,
+        }
+      : {
+          type: 'multi_static_select',
+          action_id: INPUT_CALENDAR_SELECT,
+          placeholder: { type: 'plain_text', text: '登録先のカレンダーを選択（複数可）', emoji: true },
+          options,
+        };
 
   return [
     {
       type: 'section',
       text: {
         type: 'mrkdwn',
-        text: `📅 予定を読み取りました。登録先のカレンダーを選んでください。\n${formatEventSummary(event)}`,
+        text: `📅 予定を読み取りました。登録先のカレンダーを選んで「登録する」を押してください（複数選択可）。\n${formatEventSummary(event)}`,
       },
     },
-    { type: 'actions', elements },
+    {
+      type: 'actions',
+      block_id: BLOCK_CALENDAR_SELECT,
+      elements: [selectorElement],
+    },
+    {
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: '📅 選んだカレンダーに登録する', emoji: true },
+          style: 'primary',
+          action_id: ACTION_SUBMIT_CALENDARS,
+          value: buildActionValue({ ...base, kind: 'select-calendars' }),
+        },
+      ],
+    },
   ];
 };
 
@@ -488,7 +651,7 @@ const buildDuplicateNoticeBlocks = (registration, base) => {
  * @returns {Promise<object>} 登録結果（registrationId / googleEventId を含む）
  */
 export const registerToCalendar = async (
-  { workspaceId, channelId, messageTs, reactorUserId, event, calendar, client, logger },
+  { workspaceId, channelId, messageTs, reactorUserId, event, calendar, client, logger, loadingMessageTs = null },
   deps = {},
 ) => {
   const insertEventFn = deps.insertEventFn ?? insertEvent;
@@ -553,11 +716,15 @@ export const registerToCalendar = async (
   const finishStartedAt = startTimer();
   await Promise.all([
     addCheckPromise,
-    client.chat.postMessage({
-      channel: channelId,
-      thread_ts: messageTs,
+    replyOrUpdateLoading({
+      client,
+      channelId,
+      messageTs,
+      loadingMessageTs,
       text: `✅ ${formatEventSummary(event)} を「${calendar.label}」に登録しました。`,
       blocks: buildCompletionBlocks(event, calendar, deletePayload, googleEvent?.htmlLink),
+      logger,
+      throwOnError: true,
     }),
   ]);
   logger?.debug?.(`registerToCalendar: ✅付与＋完了通知 ${elapsedMs(finishStartedAt)}ms`);
@@ -604,6 +771,8 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
   }
   inFlightRegistrations.add(lockKey);
 
+  let loadingMessageTs = null;
+  let hasLoadingReaction = false;
   try {
     const flowStartedAt = startTimer();
     // 1. 元メッセージを取得する（重複確認の DB 参照とは依存関係が無いため並行して行う）
@@ -637,6 +806,8 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
             thread_ts: messageTs,
             text: 'このメッセージはすでに登録済みです。',
             blocks: buildDuplicateNoticeBlocks(existing, { workspaceId, channelId, messageTs }),
+            unfurl_links: false,
+            unfurl_media: false,
           });
         } catch (error) {
           logger?.warn?.(`重複通知の投稿に失敗しました: ${error.message}`);
@@ -652,6 +823,11 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       }
       return { outcome: 'duplicate' };
     }
+
+    // AI 抽出に入る前に、処理中であることが分かるよう 👀 リアクションとスレッド仮メッセージを出す
+    const loading = await startLoadingIndicator({ client, channelId, messageTs, logger });
+    loadingMessageTs = loading.loadingMessageTs;
+    hasLoadingReaction = loading.hasLoadingReaction;
 
     // 登録先カレンダーは Gemini 抽出と依存関係が無いため、抽出と並行して取得を開始する
     // 抽出が失敗して先に return しても未処理の拒否にならないよう、ここで catch を付けておく
@@ -670,26 +846,28 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       extracted = await extractEventFn(messageText, { referenceDate, env: deps.env });
     } catch (error) {
       logger?.error?.(error);
-      await postThreadReply(
+      await replyOrUpdateLoading({
         client,
         channelId,
         messageTs,
-        `予定の読み取り中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        loadingMessageTs,
+        text: `予定の読み取り中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
         logger,
-      );
+      });
       return { outcome: 'extraction-error', error };
     }
     logger?.debug?.(`reaction_added: Gemini 抽出 ${elapsedMs(extractStartedAt)}ms`);
 
     // 予定として読み取れなかった場合はその旨をスレッドへ返す（無言にしない）
     if (!extracted?.hasEvent) {
-      await postThreadReply(
+      await replyOrUpdateLoading({
         client,
         channelId,
         messageTs,
-        'このメッセージからは予定として読み取れる日時が見つかりませんでした。日時が分かる形で投稿し直してから、再度 📅 を付けてみてください。',
+        loadingMessageTs,
+        text: 'このメッセージからは予定として読み取れる日時が見つかりませんでした。日時が分かる形で投稿し直してから、再度 📅 を付けてみてください。',
         logger,
-      );
+      });
       return { outcome: 'no-event' };
     }
 
@@ -706,24 +884,26 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       );
     } catch (error) {
       logger?.error?.(error);
-      await postThreadReply(
+      await replyOrUpdateLoading({
         client,
         channelId,
         messageTs,
-        `登録先カレンダーの取得中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        loadingMessageTs,
+        text: `登録先カレンダーの取得中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
         logger,
-      );
+      });
       return { outcome: 'calendars-timeout', error };
     }
     logger?.debug?.(`reaction_added: 登録先カレンダー取得 ${elapsedMs(calendarsStartedAt)}ms`);
     if (calendars.length === 0) {
-      await postThreadReply(
+      await replyOrUpdateLoading({
         client,
         channelId,
         messageTs,
-        '連携する Google カレンダーが設定されていません。アプリのホーム画面からカレンダーを設定してから、再度 📅 を付けてください。',
+        loadingMessageTs,
+        text: '連携する Google カレンダーが設定されていません。アプリのホーム画面からカレンダーを設定してから、再度 📅 を付けてください。',
         logger,
-      );
+      });
       return { outcome: 'no-calendar' };
     }
 
@@ -739,9 +919,11 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       );
       logger?.debug?.(`reaction_added: 似た予定の検索 ${elapsedMs(similarStartedAt)}ms`);
       if (similar.length > 0) {
-        await client.chat.postMessage({
-          channel: channelId,
-          thread_ts: messageTs,
+        await replyOrUpdateLoading({
+          client,
+          channelId,
+          messageTs,
+          loadingMessageTs,
           text: '似た予定がすでに登録されています。どうしますか？',
           blocks: buildSimilarConfirmBlocks(extracted, similar, {
             workspaceId,
@@ -752,6 +934,8 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
             calendarId: targetCalendar.googleCalendarId,
             similarEventIds: similar.map((item) => item.id),
           }),
+          logger,
+          throwOnError: true,
         });
         return { outcome: 'awaiting-similar-confirmation' };
       }
@@ -766,6 +950,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
           calendar: targetCalendar,
           client,
           logger,
+          loadingMessageTs,
         },
         deps,
       );
@@ -775,9 +960,11 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       return { outcome: 'registered', ...result };
     }
 
-    await client.chat.postMessage({
-      channel: channelId,
-      thread_ts: messageTs,
+    await replyOrUpdateLoading({
+      client,
+      channelId,
+      messageTs,
+      loadingMessageTs,
       text: '登録先のカレンダーを選んでください。',
       blocks: buildCalendarSelectBlocks(extracted, calendars, {
         workspaceId,
@@ -786,19 +973,23 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         reactorUserId,
         event: extracted,
       }),
+      logger,
+      throwOnError: true,
     });
     return { outcome: 'awaiting-calendar-selection' };
   } catch (error) {
     logger?.error?.(error);
-    await postThreadReply(
+    await replyOrUpdateLoading({
       client,
       channelId,
       messageTs,
-      `予定の登録中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+      loadingMessageTs,
+      text: `予定の登録中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
       logger,
-    );
+    });
     return { outcome: 'error', error };
   } finally {
+    await clearLoadingReaction({ client, channelId, messageTs, hasLoadingReaction, logger });
     inFlightRegistrations.delete(lockKey);
   }
 };
@@ -819,7 +1010,10 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
 export const handleSelectCalendar = async ({ ack, body, client, respond, logger }, deps = {}) => {
   await ack();
   const value = parseActionValue(body?.actions?.[0]?.value ?? '');
-  if (value?.kind !== 'select-calendar' || !value?.event || !value?.calendarId) {
+  const isMultiSubmit = value?.kind === 'select-calendars';
+  const isLegacySingle = value?.kind === 'select-calendar' && Boolean(value?.calendarId);
+
+  if ((!isMultiSubmit && !isLegacySingle) || !value?.event) {
     await respond?.({
       text: '選択内容を読み取れませんでした。元メッセージへ再度 📅 を付けてみてください。',
       replace_original: false,
@@ -835,13 +1029,32 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
     return { outcome: 'forbidden' };
   }
 
+  // 複数選択 UI（チェックボックス / マルチセレクト）から選択済みカレンダーID一覧を取り出す
+  const selectedIds = isMultiSubmit
+    ? (body?.state?.values?.[BLOCK_CALENDAR_SELECT]?.[INPUT_CALENDAR_SELECT]?.selected_options ?? [])
+        .map((option) => option?.value)
+        .filter(Boolean)
+    : [value.calendarId];
+
+  if (selectedIds.length === 0) {
+    await respond?.({
+      text: '⚠️ 登録先のカレンダーを 1 つ以上選んでからボタンを押してください。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'no-calendar-selected' };
+  }
+
   try {
     const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
     // 選択された共有カレンダーが今も登録先として有効か確認するため、一覧を改めて取得する
     const getCalendarsFn = deps.getCalendarsFn ?? getRegistrationCalendars;
     const calendars = await getCalendarsFn(value.workspaceId, db);
-    const calendar = calendars.find((item) => item.googleCalendarId === value.calendarId);
-    if (!calendar) {
+    const selectedCalendars = selectedIds
+      .map((id) => calendars.find((item) => item.googleCalendarId === id))
+      .filter(Boolean);
+
+    if (selectedCalendars.length === 0) {
       await respond?.({
         text: '選択されたカレンダーが見つかりませんでした。設定を確認してから再度お試しください。',
         replace_original: false,
@@ -850,47 +1063,129 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
     }
 
     const registerFn = deps.registerFn ?? registerToCalendar;
-    // 選択先に似た予定があれば、登録前に確認ボタンを出して選んでもらう
-    const similar = await findSimilarEventsSafe(
-      { workspaceId: value.workspaceId, event: value.event, calendar, logger },
-      deps,
-    );
-    if (similar.length > 0) {
-      await respond?.({
-        text: '似た予定がすでに登録されています。どうしますか？',
-        blocks: buildSimilarConfirmBlocks(value.event, similar, {
+
+    // 1件だけ選択された場合は従来どおり選択メッセージをそのまま結果へ差し替える（二重表示を防ぐ）
+    if (selectedCalendars.length === 1) {
+      const calendar = selectedCalendars[0];
+      const similar = await findSimilarEventsSafe(
+        { workspaceId: value.workspaceId, event: value.event, calendar, logger },
+        deps,
+      );
+      if (similar.length > 0) {
+        await respond?.({
+          text: '似た予定がすでに登録されています。どうしますか？',
+          blocks: buildSimilarConfirmBlocks(value.event, similar, {
+            workspaceId: value.workspaceId,
+            channelId: value.channelId,
+            messageTs: value.messageTs,
+            reactorUserId: value.reactorUserId,
+            event: value.event,
+            calendarId: calendar.googleCalendarId,
+            similarEventIds: similar.map((item) => item.id),
+          }),
+          replace_original: true,
+        });
+        return { outcome: 'awaiting-similar-confirmation', calendarId: calendar.googleCalendarId };
+      }
+
+      const sourceMessageTs = body?.message?.ts ?? null;
+      await registerFn(
+        {
           workspaceId: value.workspaceId,
           channelId: value.channelId,
           messageTs: value.messageTs,
           reactorUserId: value.reactorUserId,
           event: value.event,
-          calendarId: calendar.googleCalendarId,
-          similarEventIds: similar.map((item) => item.id),
-        }),
-        replace_original: true,
-      });
-      return { outcome: 'awaiting-similar-confirmation', calendarId: calendar.googleCalendarId };
+          calendar,
+          client,
+          logger,
+          loadingMessageTs: sourceMessageTs,
+        },
+        deps,
+      );
+
+      // chat.update で選択メッセージを差し替えられなかった環境（テストのDI等）のみ respond で案内する
+      if (!sourceMessageTs || typeof client?.chat?.update !== 'function') {
+        await respond?.({
+          text: `✅ ${formatEventSummary(value.event)} を「${calendar.label}」に登録しました。`,
+          replace_original: true,
+        });
+      }
+      return { outcome: 'registered', calendarId: calendar.googleCalendarId };
     }
 
-    await registerFn(
-      {
-        workspaceId: value.workspaceId,
-        channelId: value.channelId,
-        messageTs: value.messageTs,
-        reactorUserId: value.reactorUserId,
-        event: value.event,
-        calendar,
-        client,
-        logger,
-      },
-      deps,
-    );
-
+    // 複数カレンダーが選ばれた場合は、選択メッセージを進行状況へ差し替えてから各カレンダーへ順次登録する
     await respond?.({
-      text: `✅ ${formatEventSummary(value.event)} を「${calendar.label}」に登録しました。`,
+      text: `⏳ ${selectedCalendars.length} 件のカレンダーへ登録しています...`,
       replace_original: true,
     });
-    return { outcome: 'registered', calendarId: calendar.googleCalendarId };
+
+    const results = [];
+    const registeredLabels = [];
+    for (const calendar of selectedCalendars) {
+      try {
+        const similar = await findSimilarEventsSafe(
+          { workspaceId: value.workspaceId, event: value.event, calendar, logger },
+          deps,
+        );
+        if (similar.length > 0) {
+          await client.chat.postMessage({
+            channel: value.channelId,
+            thread_ts: value.messageTs,
+            text: `「${calendar.label}」に似た予定がすでに登録されています。どうしますか？`,
+            blocks: buildSimilarConfirmBlocks(value.event, similar, {
+              workspaceId: value.workspaceId,
+              channelId: value.channelId,
+              messageTs: value.messageTs,
+              reactorUserId: value.reactorUserId,
+              event: value.event,
+              calendarId: calendar.googleCalendarId,
+              similarEventIds: similar.map((item) => item.id),
+            }),
+            unfurl_links: false,
+            unfurl_media: false,
+          });
+          results.push({ outcome: 'awaiting-similar-confirmation', calendarId: calendar.googleCalendarId });
+          continue;
+        }
+
+        await registerFn(
+          {
+            workspaceId: value.workspaceId,
+            channelId: value.channelId,
+            messageTs: value.messageTs,
+            reactorUserId: value.reactorUserId,
+            event: value.event,
+            calendar,
+            client,
+            logger,
+          },
+          deps,
+        );
+        registeredLabels.push(calendar.label);
+        results.push({ outcome: 'registered', calendarId: calendar.googleCalendarId });
+      } catch (calendarError) {
+        logger?.error?.(calendarError);
+        await postThreadReply(
+          client,
+          value.channelId,
+          value.messageTs,
+          `「${calendar.label}」への登録中にエラーが発生しました。（${calendarError.message}）`,
+          logger,
+        );
+        results.push({ outcome: 'error', calendarId: calendar.googleCalendarId, error: calendarError });
+      }
+    }
+
+    const summaryText =
+      registeredLabels.length > 0
+        ? `✅ ${formatEventSummary(value.event)} を ${registeredLabels.map((l) => `「${l}」`).join('・')} に登録しました。`
+        : '選択されたカレンダーの処理を完了しました（詳細はスレッドをご確認ください）。';
+    await respond?.({
+      text: summaryText,
+      replace_original: true,
+    });
+    return { outcome: 'registered-multiple', results };
   } catch (error) {
     logger?.error?.(error);
     await respond?.({ text: `登録中にエラーが発生しました。（${error.message}）`, replace_original: false });

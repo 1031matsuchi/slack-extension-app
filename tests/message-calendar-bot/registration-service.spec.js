@@ -6,7 +6,8 @@ import {
   ACTION_CONFIRM_REPLACE,
   ACTION_DELETE_EVENT,
   ACTION_REQUEST_DELETE,
-  ACTION_SELECT_CALENDAR,
+  ACTION_SUBMIT_CALENDARS,
+  BLOCK_CALENDAR_SELECT,
   buildActionValue,
   handleDeleteEvent,
   handleDeleteRequestSubmit,
@@ -14,6 +15,9 @@ import {
   handleRequestDelete,
   handleSelectCalendar,
   handleSimilarConfirmation,
+  INPUT_CALENDAR_SELECT,
+  LOADING_MESSAGE_TEXT,
+  LOADING_REACTION,
   parseActionValue,
   VIEW_DELETE_REQUEST_MODAL,
 } from '../../apps/message-calendar-bot/services/registration-service.js';
@@ -53,6 +57,7 @@ describe('message-calendar-bot registration service', () => {
       },
       chat: {
         postMessage: mock.fn(async () => ({ ts: '1700000001.000200' })),
+        update: mock.fn(async () => ({ ok: true })),
         postEphemeral: mock.fn(async () => ({})),
       },
       views: {
@@ -107,8 +112,17 @@ describe('message-calendar-bot registration service', () => {
       SINGLE_CALENDAR[0].googleCalendarId,
     );
     assert.strictEqual(fakePrisma.calendarEventRegistration.create.mock.callCount(), 1);
-    assert.strictEqual(fakeClient.reactions.add.mock.calls[0].arguments[0].name, 'white_check_mark');
-    const completion = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    // 処理中は 👀 を付けて完了時に解除し、✅ を付与すること
+    assert.strictEqual(fakeClient.reactions.add.mock.calls[0].arguments[0].name, LOADING_REACTION);
+    assert.strictEqual(fakeClient.reactions.add.mock.calls[1].arguments[0].name, 'white_check_mark');
+    assert.strictEqual(fakeClient.reactions.remove.mock.calls[0].arguments[0].name, LOADING_REACTION);
+    // スレッドへ仮メッセージを投稿し、完了時に chat.update で差し替えること
+    assert.strictEqual(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, LOADING_MESSAGE_TEXT);
+    const completion = fakeClient.chat.update.mock.calls[0].arguments[0];
+    assert.strictEqual(completion.ts, '1700000001.000200');
+    // Google Workspace リンクプレビューが出ないよう unfurl を無効化していること
+    assert.strictEqual(completion.unfurl_links, false);
+    assert.strictEqual(completion.unfurl_media, false);
     const deleteButton = completion.blocks[1].elements[0];
     assert.strictEqual(deleteButton.action_id, ACTION_DELETE_EVENT);
     const payload = parseActionValue(deleteButton.value);
@@ -149,9 +163,10 @@ describe('message-calendar-bot registration service', () => {
 
     const result = await handleReactionAdded(baseEventArgs(), deps);
 
-    // 抽出エラーの案内を返し、カレンダー取得の拒否が未処理のまま残らないこと
+    // 抽出エラーの案内を返し、カレンダー取得の拒否が未処理のまま残らないこと（👀 も解除されること）
     assert.strictEqual(result.outcome, 'extraction-error');
-    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /読み取り中にエラー/);
+    assert.match(fakeClient.chat.update.mock.calls[0].arguments[0].text, /読み取り中にエラー/);
+    assert.strictEqual(fakeClient.reactions.remove.mock.calls[0].arguments[0].name, LOADING_REACTION);
   });
 
   it('should skip registration when an active record already exists', async () => {
@@ -205,11 +220,18 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'awaiting-calendar-selection');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
-    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
-    assert.strictEqual(posted.blocks[1].elements.length, 2);
-    assert.strictEqual(posted.blocks[1].elements[0].action_id, ACTION_SELECT_CALENDAR);
-    const payload = parseActionValue(posted.blocks[1].elements[1].value);
-    assert.strictEqual(payload.calendarId, 'cal-b@group.calendar.google.com');
+    const posted = fakeClient.chat.update.mock.calls[0].arguments[0];
+    // 10件以下の複数カレンダーはチェックボックス＋確定ボタンで複数選択できること
+    const selector = posted.blocks[1].elements[0];
+    assert.strictEqual(posted.blocks[1].block_id, BLOCK_CALENDAR_SELECT);
+    assert.strictEqual(selector.type, 'checkboxes');
+    assert.strictEqual(selector.action_id, INPUT_CALENDAR_SELECT);
+    assert.strictEqual(selector.options.length, 2);
+    assert.strictEqual(selector.options[1].value, 'cal-b@group.calendar.google.com');
+    const submitButton = posted.blocks[2].elements[0];
+    assert.strictEqual(submitButton.action_id, ACTION_SUBMIT_CALENDARS);
+    const payload = parseActionValue(submitButton.value);
+    assert.strictEqual(payload.kind, 'select-calendars');
     assert.strictEqual(payload.event.title, '架空テスト会議');
   });
 
@@ -242,7 +264,7 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'calendars-timeout');
     assert(Date.now() - startedAt < 2000);
-    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    const posted = fakeClient.chat.update.mock.calls[0].arguments[0];
     assert.match(posted.text, /登録先カレンダーの取得中にエラーが発生しました/);
   });
 
@@ -253,7 +275,7 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'no-calendar');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
-    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /ホーム画面/);
+    assert.match(fakeClient.chat.update.mock.calls[0].arguments[0].text, /ホーム画面/);
   });
 
   it('should reply in thread when the message has no event', async () => {
@@ -263,7 +285,7 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'no-event');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
-    assert.match(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, /見つかりませんでした/);
+    assert.match(fakeClient.chat.update.mock.calls[0].arguments[0].text, /見つかりませんでした/);
   });
 
   it('should reply in thread and log when extraction fails', async () => {
@@ -642,7 +664,7 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'awaiting-similar-confirmation');
     assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
-    const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    const posted = fakeClient.chat.update.mock.calls[0].arguments[0];
     assert.match(posted.text, /似た予定/);
     assert.strictEqual(posted.blocks[1].elements.length, 3);
     assert.strictEqual(posted.blocks[1].elements[0].action_id, ACTION_CONFIRM_REPLACE);
@@ -1006,5 +1028,94 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(result.outcome, 'forbidden');
     assert.strictEqual(registerFn.mock.callCount(), 0);
     assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+  });
+
+  it('should fall back to postMessage when updating the loading message fails', async () => {
+    fakeClient.chat.update = mock.fn(async () => {
+      throw new Error('message_not_found');
+    });
+    const deps = baseDeps();
+
+    const result = await handleReactionAdded(baseEventArgs(), deps);
+
+    assert.strictEqual(result.outcome, 'registered');
+    // 1回目は読み込み中メッセージ、2回目は chat.update 失敗時のフォールバック完了通知
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 2);
+    assert.strictEqual(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text, LOADING_MESSAGE_TEXT);
+    assert.match(fakeClient.chat.postMessage.mock.calls[1].arguments[0].text, /登録しました/);
+    assert.strictEqual(fakeClient.reactions.remove.mock.calls[0].arguments[0].name, LOADING_REACTION);
+  });
+
+  it('should register to multiple selected calendars from checkboxes and warn when none selected', async () => {
+    const calendars = [
+      { googleCalendarId: 'cal-a@group.calendar.google.com', label: '全体行事', isDefault: false },
+      { googleCalendarId: 'cal-b@group.calendar.google.com', label: '部活', isDefault: false },
+    ];
+    const registerFn = mock.fn(async () => ({ registrationId: 1, googleEventId: 'evt_multi' }));
+    const respond = mock.fn(async () => ({}));
+    const value = buildActionValue({
+      kind: 'select-calendars',
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      reactorUserId: 'U_REACTOR',
+      event: { ...TIMED_EVENT },
+    });
+
+    // 1. 未選択のまま確定ボタンを押した場合は ephemeral で案内し、登録しないこと
+    const emptyResult = await handleSelectCalendar(
+      {
+        ack: mock.fn(async () => ({})),
+        body: {
+          team: { id: 'W_TEAM_1' },
+          user: { id: 'U_REACTOR' },
+          actions: [{ value }],
+          state: { values: { [BLOCK_CALENDAR_SELECT]: { [INPUT_CALENDAR_SELECT]: { selected_options: [] } } } },
+        },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      { registerFn, getCalendarsFn: mock.fn(async () => calendars), prismaClient: fakePrisma },
+    );
+    assert.strictEqual(emptyResult.outcome, 'no-calendar-selected');
+    assert.strictEqual(registerFn.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+
+    // 2. 2つのカレンダーを選択して確定ボタンを押した場合は両方へ登録されること
+    const multiResult = await handleSelectCalendar(
+      {
+        ack: mock.fn(async () => ({})),
+        body: {
+          team: { id: 'W_TEAM_1' },
+          user: { id: 'U_REACTOR' },
+          actions: [{ value }],
+          state: {
+            values: {
+              [BLOCK_CALENDAR_SELECT]: {
+                [INPUT_CALENDAR_SELECT]: {
+                  selected_options: [
+                    { value: 'cal-a@group.calendar.google.com' },
+                    { value: 'cal-b@group.calendar.google.com' },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      {
+        registerFn,
+        findSimilarEventsFn: mock.fn(async () => []),
+        getCalendarsFn: mock.fn(async () => calendars),
+        prismaClient: fakePrisma,
+      },
+    );
+    assert.strictEqual(multiResult.outcome, 'registered-multiple');
+    assert.strictEqual(multiResult.results.length, 2);
+    assert.strictEqual(registerFn.mock.callCount(), 2);
   });
 });
