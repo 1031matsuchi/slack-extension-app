@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>行事予定カレンダー自動登録</title>
+  <!-- Tailwind CSS を CDN から読み込み、bg-... や hidden などのデザイン・表示切替クラスを有効にする -->
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+
+<body class="bg-slate-50 text-slate-800 p-4 md:p-8 min-h-screen">
+  <div class="max-w-5xl mx-auto bg-white rounded-xl shadow-md p-6 border border-slate-200">
+
+    <!-- ヘッダー -->
+    <header class="mb-6 border-b pb-4">
+      <h1 class="text-2xl font-bold text-slate-900">行事予定カレンダー自動登録</h1>
+      <p class="text-sm text-slate-500 mt-1">行事予定ファイル（Excel / CSV / PDF / 画像）を解析し、確認・編集後に登録先カレンダーを選んで一括登録します。</p>
+    </header>
+
+    <!-- ファイルアップロード -->
+    <section class="mb-6">
+      <div class="flex flex-col sm:flex-row items-center gap-3">
+        <input type="file" id="fileInput" accept=".xlsx,.xls,.ods,.csv,.tsv,.txt,.pdf,image/*"
+          class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 border border-slate-300 rounded-lg p-1 cursor-pointer">
+        <button id="analyzeBtn" onclick="analyzeFile()"
+          class="w-full sm:w-auto px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg shrink-0">
+          読み込みを実行
+        </button>
+      </div>
+    </section>
+
+    <!-- メッセージ・重複一覧表示 -->
+    <div id="statusBanner" class="hidden mb-6 p-4 rounded-lg border text-sm">
+      <div id="statusMessage" class="font-semibold"></div>
+      <ul id="statusDetailList" class="hidden mt-2 list-disc list-inside space-y-1 text-xs"></ul>
+    </div>
+
+    <!-- ローディング -->
+    <div id="loading" class="hidden my-8 text-center py-8 bg-slate-50 rounded-lg border border-dashed border-slate-300">
+      <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-indigo-600 border-t-transparent mb-2">
+      </div>
+      <p id="loadingText" class="text-sm font-medium text-slate-600">処理中...</p>
+    </div>
+
+    <!-- 結果テーブル（長期・重複・要確認のみ表示） -->
+    <section id="resultSection" class="hidden">
+      <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-lg font-semibold text-slate-800">予定の確認</h2>
+          <span id="reviewSummaryBadge"
+            class="text-xs text-slate-700 bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200"></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="toggleNormalBtn" type="button" onclick="toggleNormalEvents()"
+            class="hidden px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold">
+            通常予定も表示 (0件)
+          </button>
+          <button id="deleteSelectedBtn" onclick="deleteSelectedRows()" disabled
+            class="hidden px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold">
+            チェックした予定を削除 (<span id="selectedCount">0</span>)
+          </button>
+        </div>
+      </div>
+
+      <!-- 行の色分け凡例（文字バッジの代わりに左枠と背景色で状態を判別する） -->
+      <div id="colorLegend" class="flex flex-wrap items-center gap-4 text-xs text-slate-600 mb-3">
+        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-sky-500 inline-block"></span>長期予定</span>
+        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-amber-400 inline-block"></span>重複</span>
+        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-rose-500 inline-block"></span>要確認（日付等エラー）</span>
+        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-emerald-500 inline-block"></span>通常予定</span>
+      </div>
+
+      <div id="noReviewNotice"
+        class="hidden mb-4 p-4 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-sm"></div>
+
+      <div id="eventTableContainer" class="overflow-x-auto border border-slate-200 rounded-lg mb-4">
+        <table class="w-full text-sm text-left text-slate-600">
+          <thead class="text-xs text-slate-700 bg-slate-100 border-b">
+            <tr>
+              <th class="px-3 py-2.5 text-center w-10">
+                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)"
+                  title="全選択 / 全解除">
+              </th>
+              <th class="px-3 py-2.5">行事名</th>
+              <th class="px-3 py-2.5">開始日</th>
+              <th class="px-3 py-2.5">終了日</th>
+              <th class="px-3 py-2.5">備考</th>
+            </tr>
+          </thead>
+          <tbody id="eventTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="flex justify-end">
+        <button onclick="openConfirmModal()"
+          class="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg text-sm">
+          Googleカレンダーへ一括登録
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 登録直前モーダル（カレンダー選択 ＆ 重複最終確認） -->
+  <div id="confirmModal" class="hidden fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      <h3 class="text-lg font-bold text-slate-900 mb-3">登録先カレンダーの選択と確認</h3>
+
+      <!-- カレンダー選択 -->
+      <div class="mb-4">
+        <div class="flex justify-between items-center mb-1">
+          <label for="calendarSelect" class="block text-sm font-semibold text-slate-700">登録先 Google カレンダー</label>
+          <button type="button" onclick="loadCalendars()" class="text-xs text-indigo-600 hover:underline">
+            一覧を再読込
+          </button>
+        </div>
+        <select id="calendarSelect" onchange="handleCalendarChange()"
+          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white">
+          <option value="__manual__">（カレンダー ID を直接入力する）</option>
+        </select>
+        <input type="text" id="calendarIdInput" value="primary" onchange="runModalDuplicateCheck()"
+          placeholder="primary または共有カレンダー ID" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm mt-2">
+      </div>
+
+      <!-- 選択カレンダーとの重複チェック結果表示 -->
+      <div id="modalCheckBox" class="mb-4 p-3 rounded-lg border text-xs bg-slate-50 border-slate-200 text-slate-700">
+        <div id="modalMessage" class="font-semibold whitespace-pre-line"></div>
+        <ul id="modalDuplicateList" class="hidden mt-2 list-disc list-inside space-y-1 max-h-36 overflow-y-auto"></ul>
+      </div>
+
+      <label class="flex items-center gap-2 text-sm text-slate-700 mb-6 cursor-pointer">
+        <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded border-slate-300">
+        <span>重複する予定はスキップして登録する（推奨）</span>
+      </label>
+
+      <div class="flex justify-end gap-3">
+        <button onclick="closeConfirmModal()"
+          class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 text-sm">
+          戻る
+        </button>
+        <button id="modalRegisterBtn" onclick="executeRegister()"
+          class="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium rounded-lg text-sm">
+          登録を実行する
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 定数・状態変数の定義
+    // =========================================================================
+
+    // アップロードできるファイルサイズの上限（5MB = 5 × 1024 × 1024 バイト）
+    // GAS や Gemini API へ Base64 文字列で安全に送れるサイズに制限しています
+    const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+
+    // 拡張子と MIME タイプ（ファイル形式名）の対応表
+    // Windows 等のブラウザでは .xlsx の file.type が空になることがあるため、拡張子から補完します
+    const MIME_TYPES = {
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      xls: 'application/vnd.ms-excel',
+      ods: 'application/vnd.oasis.opendocument.spreadsheet',
+      csv: 'text/csv',
+      tsv: 'text/plain',
+      txt: 'text/plain',
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp'
+    };
+
+    // 上部バナーやモーダル内ボックスで共通利用する Tailwind CSS の配色クラス
+    const STATUS_STYLES = {
+      info: 'bg-slate-50 border-slate-200 text-slate-700',
+      warn: 'bg-amber-50 border-amber-200 text-amber-800',
+      error: 'bg-rose-50 border-rose-200 text-rose-700',
+      success: 'bg-emerald-50 border-emerald-200 text-emerald-700'
+    };
+
+    // 画面全体で保持する予定データの配列
+    let eventsData = [];
+
+    // 登録先カレンダー一覧をすでにサーバーから取得済みかどうかを覚えるフラグ
+    // 毎回 API を呼ばなくて済むように、一度取得したら true にします
+    let calendarsLoaded = false;
+
+    // 通常予定（単日かつ重複・エラーなし）も確認テーブルへ表示するかどうかの切り替えフラグ
+    // 初期状態は false（長期・重複・エラーだけを表示し、ボタンを押したときだけ true になる）
+    let showNormalEvents = false;
+
+    // =========================================================================
+    // 1. ファイル選択 〜 AI 解析実行
+    // =========================================================================
+
+    // 「解析を実行」ボタンが押されたときに動く関数
+    async function analyzeFile() {
+      // ファイル選択欄（<input type="file" id="fileInput">）から1つ目のファイルを取り出す
+      const file = document.getElementById('fileInput').files[0];
+      if (!file) return showBanner('ファイルを選択してください。', 'error');
+      if (file.size > MAX_FILE_SIZE_BYTES) return showBanner('ファイルサイズは 5MB 以下にしてください。', 'error');
+
+      // ボタンの二重押し防止
+      showBanner('', '');
+      setLoading(true, '読み込み中...');
+      document.getElementById('resultSection').classList.add('hidden');
+
+      try {
+        // ファイルをそのままの文字データ（Base64）に変換する（ブラウザ側で Excel を分解すると文字化けするため）
+        const fileData = await readFileAsBase64(file);
+
+        // サーバー側（code.gs）の importCalendarEvents() を呼び出す
+        // checkOnly: true にすることで「まだカレンダー登録はせず、読み込みとファイル内重複チェックだけ」を行う
+        callGasFn(
+          'importCalendarEvents',
+          {
+            fileBase64: fileData.base64,
+            mimeType: fileData.mimeType,
+            fileName: file.name,
+            checkOnly: true
+          },
+          handleAnalyzeResponse,
+          () => setLoading(false)
+        );
+      } catch (err) {
+        setLoading(false);
+        showBanner('ファイル読込エラー: ' + err.message, 'error');
+      }
+    }
+
+    // 読み込みの結果がサーバーから返ってきたときに画面を更新する関数
+    function handleAnalyzeResponse(res) {
+      // 読み込み自体が失敗し、1件も予定を取り出せなかった場合は赤いエラーバナーを出して終了する
+      if (!res || (!res.success && (!res.extractedEvents || res.extractedEvents.length === 0))) {
+        return showBanner((res && res.message) || '解析に失敗しました。', 'error');
+      }
+
+      // 前回の解析状態・通常予定の表示フラグをリセットする
+      showNormalEvents = false;
+      eventsData = (res.extractedEvents || []).map((ev) => ({
+        title: ev.title || '',
+        startDate: ev.startDate || '',
+        endDate: ev.endDate || ev.startDate || '',
+        description: ev.description || '',
+        isDuplicate: Boolean(ev.isDuplicate),
+        duplicateReason: ev.isDuplicate ? ev.note || '重複あり' : '',
+        // チェックボックスの選択状態（初期値は未選択 false）
+        selected: false
+      }));
+
+      // 確認テーブルへ出すべき「要確認（長期・重複・形式エラー）」の件数と、それ以外の通常予定件数を数える
+      const reviewCount = eventsData.filter((item) => needsConfirmation(item)).length;
+      const normalCount = eventsData.length - reviewCount;
+
+      // 下に確認テーブルがあるため、上部バナーでは「・」箇条書きを出さず概要メッセージだけを表示する
+      const summaryMessage =
+        reviewCount > 0
+          ? `全 ${eventsData.length} 件を抽出しました（要確認・長期・重複: ${reviewCount} 件／通常予定: ${normalCount} 件）。`
+          : `全 ${eventsData.length} 件を抽出しました。長期予定・重複・エラーなどの確認対象はありません。そのまま「Googleカレンダーへ一括登録」へ進めます。`;
+
+      showBanner(summaryMessage, reviewCount > 0 ? 'warn' : 'success');
+      document.getElementById('resultSection').classList.remove('hidden');
+      renderTable();
+    }
+
+    // =========================================================================
+    // 2. 要確認予定（長期・重複・エラー）および通常予定のテーブル表示・編集・削除
+    // =========================================================================
+
+    // 「通常予定も表示 / 通常予定を隠す」ボタンが押されたときに表示対象を切り替える関数
+    function toggleNormalEvents() {
+      showNormalEvents = !showNormalEvents;
+      // 通常予定を隠すときは、非表示になった行のチェック状態が残らないよう選択を解除する
+      if (!showNormalEvents) {
+        eventsData.forEach((item) => {
+          if (!needsConfirmation(item)) {
+            item.selected = false;
+          }
+        });
+      }
+      renderTable();
+    }
+
+    // 確認対象の予定（通常予定表示 ON のときは全件）を HTML テーブルへ入れなおす関数
+    function renderTable() {
+      const tbody = document.getElementById('eventTableBody');
+      // いったんテーブルの中身を空にしてから入れなおす
+      tbody.innerHTML = '';
+
+      // 要確認件数・通常予定件数・現在の表示対象行をそれぞれ求める
+      const reviewCount = eventsData.filter((item) => needsConfirmation(item)).length;
+      const normalCount = eventsData.length - reviewCount;
+      const visibleEntries = getVisibleEventEntries();
+      document.getElementById('reviewSummaryBadge').textContent = showNormalEvents
+        ? `全 ${eventsData.length} 件を表示中（要確認: ${reviewCount} 件 ／ 通常予定: ${normalCount} 件）`
+        : `確認対象: ${reviewCount} 件 ／ 通常予定（表示省略・登録対象）: ${normalCount} 件`;
+
+      // 「通常予定も表示」ボタンは通常予定が 1 件以上あるときだけ表示し、状態に応じて文言と色を切り替える
+      const toggleBtn = document.getElementById('toggleNormalBtn');
+      toggleBtn.classList.toggle('hidden', normalCount === 0);
+      toggleBtn.textContent = showNormalEvents ? `通常予定を隠す (${normalCount}件)` : `通常予定も表示 (${normalCount}件)`;
+      toggleBtn.className = showNormalEvents
+        ? 'px-3 py-1.5 border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold'
+        : 'px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold';
+      if (normalCount === 0) toggleBtn.classList.add('hidden');
+
+      // 表示対象が 0 件のときはテーブル・凡例・削除ボタンを隠し、緑色の確認メッセージだけを表示する
+      const hasVisible = visibleEntries.length > 0;
+      document.getElementById('eventTableContainer').classList.toggle('hidden', !hasVisible);
+      document.getElementById('colorLegend').classList.toggle('hidden', !hasVisible);
+      document.getElementById('deleteSelectedBtn').classList.toggle('hidden', !hasVisible);
+      const noReviewEl = document.getElementById('noReviewNotice');
+      noReviewEl.classList.toggle('hidden', hasVisible);
+      if (!hasVisible) {
+        noReviewEl.textContent = `要確認・長期・重複の予定はありません。抽出された全 ${eventsData.length} 件をそのまま「Googleカレンダーへ一括登録」できます。`;
+      }
+
+      // 表示対象の行だけを 1 行ずつ <tr> 要素として生成し、テーブルへ追加する
+      visibleEntries.forEach(({ item, index }) => {
+        const dateError = checkDateError(item);
+        const days = getEventDurationDays(item);
+        const isLongTerm = isLongTermEvent(item);
+
+        // 文字ラベルの代わりに左枠と背景色で状態を区別する（赤: 要確認 / 黄: 重複 / 青: 長期 / 緑: 通常）
+        const rowStyle = dateError
+          ? 'bg-rose-50/70 border-l-4 border-rose-500'
+          : item.isDuplicate
+            ? 'bg-amber-50/80 border-l-4 border-amber-400'
+            : isLongTerm
+              ? 'bg-sky-50/70 border-l-4 border-sky-500'
+              : 'bg-emerald-50/50 border-l-4 border-emerald-500';
+        const hint = dateError
+          ? '日付・行事名を確認してください'
+          : item.isDuplicate
+            ? item.duplicateReason
+            : '';
+        const rowTitle = dateError
+          ? '要確認（日付・行事名エラー）'
+          : item.isDuplicate
+            ? '重複予定'
+            : isLongTerm
+              ? `長期予定（${days}日間）`
+              : '通常予定';
+
+        // 入力値（value=...）には必ず escapeHtml() を使って XSS（文字化け・HTML崩れ）を防ぐ
+        // onchange で元の eventsData[index] を直接更新できるように元の添字 index を埋め込んでいる
+        const tr = document.createElement('tr');
+        tr.className = `border-b ${rowStyle}`;
+        tr.title = rowTitle;
+        tr.innerHTML = `
+          <td class="px-3 py-2 text-center">
+            <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleRowSelect(${index}, this.checked)">
+          </td>
+          <td class="px-2 py-2"><input type="text" value="${escapeHtml(item.title)}" onchange="updateData(${index}, 'title', this.value)" class="w-full border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.startDate)}" onchange="updateData(${index}, 'startDate', this.value)" class="border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
+          <td class="px-2 py-2">
+            <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考" class="w-full border border-slate-300 rounded px-2 py-1 text-xs bg-white/80">
+            ${hint ? `<div class="text-xs text-slate-700 mt-1">${escapeHtml(hint)}</div>` : ''}
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      // 削除ボタンの有効/無効と選択件数表示を最新の状態に合わせる
+      updateSelectionControls();
+    }
+
+    // "YYYY-MM-DD" の文字列を日本時間（ローカル時刻）の Date オブジェクトへ安全に変換する関数
+    // ※ new Date("2028-04-08") とそのまま書くと時差（UTC）で日付判定がズレるのを防ぐため年・月・日に分解する
+    function parseLocalYmd(ymd) {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+      if (!m) return null;
+      // JavaScript の月は 0 始まり（0 = 1月）なので m[2] から 1 を引く
+      return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    }
+
+    // 予定が何日間続くかを計算して返す関数（同じ日なら 1 日、5/10〜5/12 なら 3 日間）
+    function getEventDurationDays(item) {
+      const start = parseLocalYmd(item.startDate);
+      const end = parseLocalYmd(item.endDate);
+      if (!start || !end || end < start) return 1;
+      // 1日 = 86400000 ミリ秒（24時間 × 60分 × 60秒 × 1000ミリ秒）
+      return Math.round((end - start) / 86400000) + 1;
+    }
+
+    // 2日間以上にまたがる予定を「長期予定」として判定する関数
+    function isLongTermEvent(item) {
+      return getEventDurationDays(item) >= 2;
+    }
+
+    // その予定を画面の確認テーブルに表示すべきかどうかを判定する関数
+    // 形式エラー・重複・2日以上の長期予定のどれかに当てはまれば true（表示対象）を返す
+    function needsConfirmation(item) {
+      return checkDateError(item) || Boolean(item.isDuplicate) || isLongTermEvent(item);
+    }
+
+    // 現在の表示モード（通常予定も表示中か、要確認のみか）で画面に出すべき行か判定する関数
+    function isRowVisible(item) {
+      return showNormalEvents || needsConfirmation(item);
+    }
+
+    // eventsData の中から「画面に表示すべき予定」だけを、元の添字 index とセットで取り出す関数
+    function getVisibleEventEntries() {
+      return eventsData
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => isRowVisible(item));
+    }
+
+    // 行事名が空、日付の形式が不正、または「開始日 > 終了日」になっていないかをチェックする関数
+    function checkDateError(item) {
+      const start = parseLocalYmd(item.startDate);
+      const end = parseLocalYmd(item.endDate);
+      return !item.title || !start || !end || start > end;
+    }
+
+    // ユーザーがテーブル上の文字や日付を書き換えたときに呼ばれる関数
+    function updateData(index, key, value) {
+      eventsData[index][key] = value;
+      // タイトルや日付を直した場合は過去の重複フラグをいったんリセットし、テーブルを再描画する
+      if (key === 'title' || key === 'startDate' || key === 'endDate') {
+        eventsData[index].isDuplicate = false;
+        eventsData[index].duplicateReason = '';
+      }
+      renderTable();
+    }
+
+    // 各行左端のチェックボックスがクリックされたときに選択状態を記録する関数
+    function toggleRowSelect(index, checked) {
+      eventsData[index].selected = checked;
+      updateSelectionControls();
+    }
+
+    // ヘッダーの全選択チェックボックスが押されたときの関数
+    // ※ 画面に見えている要確認行だけをチェックし、非表示の通常予定には触らないようにしている
+    function toggleSelectAll(checked) {
+      getVisibleEventEntries().forEach(({ item }) => {
+        item.selected = checked;
+      });
+      renderTable();
+    }
+
+    // 「チェックした予定を削除」ボタンが押されたとき、チェック済みの表示行を登録対象から外す関数
+    // ※ 非表示の通常予定を誤って削除しないよう isRowVisible(item) を条件に入れている
+    function deleteSelectedRows() {
+      if (!eventsData.some((item) => isRowVisible(item) && item.selected)) return;
+      eventsData = eventsData.filter((item) => !(isRowVisible(item) && item.selected));
+      renderTable();
+    }
+
+    // 削除ボタンの上にある選択件数表示（0）やボタンの押しやすさ（disabled）を更新する関数
+    function updateSelectionControls() {
+      const visibleEntries = getVisibleEventEntries();
+      const selectedCount = visibleEntries.filter(({ item }) => item.selected).length;
+      document.getElementById('selectedCount').textContent = String(selectedCount);
+      document.getElementById('deleteSelectedBtn').disabled = selectedCount === 0;
+      document.getElementById('selectAllCheckbox').checked = visibleEntries.length > 0 && selectedCount === visibleEntries.length;
+    }
+
+    // =========================================================================
+    // 3. 登録直前モーダル（カレンダー選択 ＆ カレンダー重複チェック ＆ 本登録）
+    // =========================================================================
+
+    // 「Googleカレンダーへ一括登録」ボタンが押されたときに確認モーダルを開く関数
+    function openConfirmModal() {
+      if (eventsData.length === 0) return showBanner('登録する予定がありません。', 'error');
+      document.getElementById('confirmModal').classList.remove('hidden');
+
+      // 初回はカレンダー一覧を取得し、2回目以降はすでに並んでいるカレンダーで重複チェックだけ実行する
+      if (!calendarsLoaded) {
+        loadCalendars();
+      } else {
+        runModalDuplicateCheck();
+      }
+    }
+
+    // 確認モーダルを閉じる関数（「戻る」ボタン等で呼ばれる）
+    function closeConfirmModal() {
+      document.getElementById('confirmModal').classList.add('hidden');
+    }
+
+    // プルダウン（または ID 直接入力欄）から、現在選ばれている登録先カレンダー ID を取り出す関数
+    function getSelectedCalendarId() {
+      const sel = document.getElementById('calendarSelect').value;
+      return sel === '__manual__' ? document.getElementById('calendarIdInput').value.trim() : sel;
+    }
+
+    // 登録先カレンダーのプルダウンを切り替えたときに呼ばれる関数
+    function handleCalendarChange() {
+      // 「直接入力する」が選ばれたときだけ、カレンダー ID 入力欄を表示する
+      const isManual = document.getElementById('calendarSelect').value === '__manual__';
+      document.getElementById('calendarIdInput').classList.toggle('hidden', !isManual);
+      // 選び直したカレンダーに対して既存予定との重複チェックを自動で走らせる
+      runModalDuplicateCheck();
+    }
+
+    // サーバー側の getAvailableCalendars() を呼び、アクセスできるカレンダー一覧を取得する関数
+    function loadCalendars() {
+      // 読み込み中はモーダル内の「登録を実行する」ボタンを押せないようにして誤操作を防ぐ
+      setModalCheckState('登録先カレンダー一覧を取得中...', 'info', [], true);
+      callGasFn('getAvailableCalendars', undefined, (res) => {
+        if (!res || !res.success) {
+          setModalCheckState((res && res.message) || 'カレンダー一覧を取得できませんでした。直接 ID を入力してください。', 'warn', [], false);
+          return;
+        }
+
+        const select = document.getElementById('calendarSelect');
+        select.innerHTML = '';
+
+        // 取得できたカレンダーを順番に <option> としてプルダウンへ追加する
+        (res.calendars || []).forEach((cal) => {
+          const opt = document.createElement('option');
+          opt.value = cal.id;
+          opt.textContent = cal.isPrimary ? `${cal.name}（マイカレンダー）` : cal.name;
+          select.appendChild(opt);
+        });
+
+        // プルダウンの最後に「手動でカレンダー ID を入力する」選択肢を追加する
+        const manualOpt = document.createElement('option');
+        manualOpt.value = '__manual__';
+        manualOpt.textContent = '（カレンダー ID を直接入力する）';
+        select.appendChild(manualOpt);
+
+        // 先頭のカレンダーを初期選択状態にする（code.gs 側で共有カレンダーが先頭に来るよう並び替え済み）
+        if ((res.calendars || []).length > 0) {
+          select.value = res.calendars[0].id;
+        }
+        calendarsLoaded = true;
+        handleCalendarChange();
+      }, () => {
+        setModalCheckState('カレンダー一覧取得に失敗しました。ID を直接入力してください。', 'warn', [], false);
+      });
+    }
+
+    // サーバー（code.gs）へ渡す予定配列の形を統一するヘルパー関数
+    // 表に出ていない通常予定も含めた eventsData 全件を送信対象にする
+    function serializeEventsForServer() {
+      return eventsData.map((e) => ({
+        title: e.title,
+        startDate: e.startDate,
+        endDate: e.endDate,
+        isAllDay: true,
+        description: e.description
+      }));
+    }
+
+    // 選択中の Google カレンダーに同じ予定がすでに入っていないかをチェックする関数
+    // ※ events を直接渡すことで、Gemini AI をもう一度動かさずに高速で重複チェックできる
+    function runModalDuplicateCheck() {
+      const calendarId = getSelectedCalendarId();
+      if (!calendarId) {
+        return setModalCheckState('登録先カレンダーを選択または入力してください。', 'warn', [], true);
+      }
+
+      setModalCheckState('選択したカレンダーとの重複を確認中...', 'info', [], true);
+      callGasFn(
+        'importCalendarEvents',
+        {
+          calendarId,
+          events: serializeEventsForServer(),
+          checkOnly: true
+        },
+        (res) => {
+          if (!res) return setModalCheckState('重複確認の結果を取得できませんでした。', 'error', [], false);
+
+          // カレンダー側で見つかった重複を裏のテーブル（eventsData）にも同期して再描画する
+          if (Array.isArray(res.extractedEvents) && res.extractedEvents.length === eventsData.length) {
+            res.extractedEvents.forEach((ev, idx) => {
+              eventsData[idx].isDuplicate = Boolean(ev.isDuplicate);
+              eventsData[idx].duplicateReason = ev.isDuplicate ? ev.note || '重複あり' : '';
+            });
+            renderTable();
+          }
+
+          const details = buildDetailMessages(res);
+          const type = !res.success ? 'error' : res.hasDuplicates || details.length > 0 ? 'warn' : 'success';
+          setModalCheckState(res.message || `合計 ${eventsData.length} 件を登録します。`, type, details, false);
+        },
+        () => {
+          setModalCheckState('重複チェック中に通信エラーが発生しました。', 'error', [], false);
+        }
+      );
+    }
+
+    // モーダル内の「登録を実行する」が押されたとき、実際に Google カレンダーへ書き込む関数
+    function executeRegister() {
+      const calendarId = getSelectedCalendarId();
+      const file = document.getElementById('fileInput').files[0];
+      if (!calendarId) return setModalCheckState('登録先カレンダーを選択してください。', 'error', [], false);
+
+      closeConfirmModal();
+      setLoading(true, 'Google カレンダーへ一括登録中...');
+
+      // checkOnly: false を渡すことでサーバー側が createAllDayEvent() による一括登録を実行する
+      callGasFn(
+        'importCalendarEvents',
+        {
+          calendarId,
+          events: serializeEventsForServer(),
+          fileName: file ? file.name : '',
+          checkOnly: false,
+          skipDuplicates: document.getElementById('skipDuplicatesCheckbox').checked
+        },
+        (res) => {
+          if (!res) return showBanner('サーバーから応答がありませんでした。', 'error');
+          const details = (res.errors || []).map((err) => `${err.title || 'エラー'}: ${err.reason}`);
+          showBanner(res.message || '登録が完了しました。', !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success', details);
+
+          // 登録がすべて成功したら、完了バナーだけ残して最初のファイル選択画面に戻す
+          if (res.success) {
+            resetToInitialScreen();
+          }
+        },
+        () => setLoading(false)
+      );
+    }
+
+    // =========================================================================
+    // 4. 共通ユーティリティ（GAS 通信・ファイル変換・UI 表示制御）
+    // =========================================================================
+
+    // GAS 標準の google.script.run を呼び出し、成功・失敗・終了後の処理をまとめて扱う共通関数
+    function callGasFn(fnName, arg, onSuccess, onDoneOrError) {
+      // ローカルサーバーや GAS 環境以外で HTML を直接開いたときは警告を出して止める
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        if (onDoneOrError) onDoneOrError();
+        return showBanner('GAS Web アプリ環境上で実行してください。', 'warn');
+      }
+      const runner = google.script.run
+        .withSuccessHandler((res) => {
+          if (onDoneOrError) onDoneOrError();
+          onSuccess(res);
+        })
+        .withFailureHandler((err) => {
+          if (onDoneOrError) onDoneOrError();
+          showBanner('通信エラー: ' + (err && err.message ? err.message : String(err)), 'error');
+        });
+
+      // 引数が不要な関数（getAvailableCalendars）は引数なしで、必要な関数は引数を渡して実行する
+      arg === undefined ? runner[fnName]() : runner[fnName](arg);
+    }
+
+    // ブラウザ上のファイルオブジェクトを FileReader で読み込み、Base64 文字列と MIME タイプを返す関数
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          // readAsDataURL の結果は "data:application/...;base64,AAAA..." の形になるため、カンマの後ろだけを取り出す
+          const dataUrl = String(e.target.result || '');
+          const ext = (file.name.split('.').pop() || '').toLowerCase();
+          resolve({
+            base64: dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl,
+            mimeType: MIME_TYPES[ext] || file.type || 'application/octet-stream'
+          });
+        };
+        reader.onerror = () => reject(new Error('ファイル読み込みに失敗しました。'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // サーバーの返却結果に含まれる重複リスト（duplicates）と形式エラー（errors）を箇条書き用文字列の配列にまとめる
+    function buildDetailMessages(res) {
+      const details = [];
+      (res.duplicates || []).forEach((dup) => details.push(dup.reason || `[${dup.startDate}] ${dup.title}（重複）`));
+      (res.errors || []).forEach((err) => details.push(`形式エラー（${err.title || '不明'}）: ${err.reason}`));
+      return details;
+    }
+
+    // 登録完了後にテーブル・入力ファイル・内部データ（eventsData）を空にして初期画面へ戻す関数
+    function resetToInitialScreen() {
+      showNormalEvents = false;
+      eventsData = [];
+      document.getElementById('eventTableBody').innerHTML = '';
+      document.getElementById('resultSection').classList.add('hidden');
+      document.getElementById('fileInput').value = '';
+      updateSelectionControls();
+    }
+
+    // ローディングスピナーの表示/非表示と、「解析を実行」ボタンの二重押し防止を切り替える関数
+    function setLoading(isLoading, text) {
+      document.getElementById('analyzeBtn').disabled = isLoading;
+      document.getElementById('loadingText').textContent = text || '処理中...';
+      document.getElementById('loading').classList.toggle('hidden', !isLoading);
+    }
+
+    // モーダル内のチェック結果メッセージ・配色・詳細リスト・「登録を実行する」ボタンの有効/無効を更新する関数
+    function setModalCheckState(message, type, details, disableSubmit) {
+      const box = document.getElementById('modalCheckBox');
+      const msgEl = document.getElementById('modalMessage');
+      const listEl = document.getElementById('modalDuplicateList');
+      box.className = `mb-4 p-3 rounded-lg border text-xs ${STATUS_STYLES[type] || STATUS_STYLES.info}`;
+      msgEl.textContent = message;
+      renderDetailList(listEl, details);
+      document.getElementById('modalRegisterBtn').disabled = Boolean(disableSubmit);
+    }
+
+    // 画面上部の結果バナー（完了・警告・エラー）を表示または非表示にする関数
+    function showBanner(message, type, details) {
+      const el = document.getElementById('statusBanner');
+      const msgEl = document.getElementById('statusMessage');
+      const listEl = document.getElementById('statusDetailList');
+
+      // メッセージが空文字のときはバナー自体に hidden クラスを付けて画面から隠す
+      if (!message) {
+        el.className = 'hidden mb-6 p-4 rounded-lg border text-sm';
+        msgEl.textContent = '';
+        renderDetailList(listEl, []);
+        return;
+      }
+
+      el.className = `mb-6 p-4 rounded-lg border text-sm ${STATUS_STYLES[type] || STATUS_STYLES.success}`;
+      msgEl.textContent = message;
+      renderDetailList(listEl, details);
+    }
+
+    // <ul> 要素の中身を消してから、詳細メッセージ配列を <li> 要素として順番に並べる関数
+    function renderDetailList(listEl, details) {
+      listEl.innerHTML = '';
+      if (Array.isArray(details) && details.length > 0) {
+        details.forEach((text) => {
+          const li = document.createElement('li');
+          li.textContent = text;
+          listEl.appendChild(li);
+        });
+        listEl.classList.remove('hidden');
+      } else {
+        listEl.classList.add('hidden');
+      }
+    }
+
+    // HTML の特殊文字（<, >, &, "）を安全な文字列へ置き換え、画面崩れやスクリプト混入（XSS）を防ぐ関数
+    function escapeHtml(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+
+</html>
