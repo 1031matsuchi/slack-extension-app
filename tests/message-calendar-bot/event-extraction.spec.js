@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   buildExtractionPrompt,
   extractEventFromText,
+  extractEventsFromText,
   extractMessageText,
   formatEventSummary,
   normalizeExtractedEvent,
@@ -48,6 +49,7 @@ describe('message-calendar-bot event extraction', () => {
       title: '文化祭',
       allDay: true,
       date: '2026-12-01',
+      endDate: null,
       startDateTime: null,
       endDateTime: null,
       location: '体育館',
@@ -405,5 +407,167 @@ describe('message-calendar-bot event extraction', () => {
       /タイムアウトしました（0秒）/,
     );
     assert(Date.now() - startedAt < 2000);
+  });
+
+  it('should normalize multi-day all-day events and fall back to single day when endDate <= date', () => {
+    const multiDay = normalizeExtractedEvent({
+      hasEvent: true,
+      title: '冬休み合宿',
+      allDay: true,
+      date: '2026-12-20',
+      endDate: '2026-12-25',
+    });
+    assert.strictEqual(multiDay.allDay, true);
+    assert.strictEqual(multiDay.date, '2026-12-20');
+    assert.strictEqual(multiDay.endDate, '2026-12-25');
+
+    // 同日または逆転した終了日は安全に単日（endDate: null）へ正規化する
+    const sameDay = normalizeExtractedEvent({
+      hasEvent: true,
+      title: 'テスト行事',
+      allDay: true,
+      date: '2026-12-20',
+      endDate: '2026-12-20',
+    });
+    assert.strictEqual(sameDay.endDate, null);
+
+    const reversed = normalizeExtractedEvent({
+      hasEvent: true,
+      title: 'テスト行事',
+      allDay: true,
+      date: '2026-12-25',
+      endDate: '2026-12-20',
+    });
+    assert.strictEqual(reversed.endDate, null);
+
+    assert.throws(
+      () =>
+        normalizeExtractedEvent({
+          hasEvent: true,
+          title: '不正終了日',
+          allDay: true,
+          date: '2026-12-20',
+          endDate: '2026-02-30',
+        }),
+      /終了日が不正/,
+    );
+  });
+
+  it('should format multi-day all-day and overnight timed event summaries', () => {
+    const allDayRange = formatEventSummary({
+      title: '冬休み合宿',
+      allDay: true,
+      date: '2026-12-20',
+      endDate: '2026-12-25',
+    });
+    assert.strictEqual(allDayRange, '📅 冬休み合宿（2026-12-20〜2026-12-25 終日）');
+
+    const overnightTimed = formatEventSummary({
+      title: '宿泊研修',
+      allDay: false,
+      startDateTime: '2026-12-20T18:00:00+09:00',
+      endDateTime: '2026-12-22T12:00:00+09:00',
+    });
+    assert.strictEqual(overnightTimed, '📅 宿泊研修（2026-12-20 18:00〜2026-12-22 12:00）');
+  });
+
+  it('should treat allDay=true as all-day even when AI also returns a 00:00 startDateTime', () => {
+    const result = normalizeExtractedEvent({
+      hasEvent: true,
+      title: '忘年会',
+      allDay: true,
+      date: null,
+      startDateTime: '2026-12-30T00:00:00+09:00',
+      endDateTime: '2026-12-30T01:00:00+09:00',
+    });
+
+    assert.strictEqual(result.allDay, true);
+    assert.strictEqual(result.date, '2026-12-30');
+    assert.strictEqual(result.startDateTime, null);
+    assert.strictEqual(result.endDateTime, null);
+  });
+
+  it('should coerce fabricated 00:00-01:00 event to all-day when message has no time expression', async () => {
+    const result = await extractEventFromText('12月30日 忘年会', {
+      referenceDate: new Date('2026-12-09T13:00:00+09:00'),
+      env: { MOCK_GEMINI: 'false' },
+      extractFn: async () => ({
+        hasEvent: true,
+        title: '忘年会',
+        allDay: false,
+        date: null,
+        endDate: null,
+        startDateTime: '2026-12-30T00:00:00+09:00',
+        endDateTime: '2026-12-30T01:00:00+09:00',
+      }),
+    });
+
+    assert.strictEqual(result.allDay, true);
+    assert.strictEqual(result.date, '2026-12-30');
+    assert.strictEqual(result.endDate, null);
+    assert.strictEqual(result.startDateTime, null);
+    assert.strictEqual(result.endDateTime, null);
+  });
+
+  it('should keep 00:00 timed event when message explicitly mentions midnight time', async () => {
+    const result = await extractEventFromText('12月30日 0時〜1時 メンテナンス', {
+      referenceDate: new Date('2026-12-09T13:00:00+09:00'),
+      env: { MOCK_GEMINI: 'false' },
+      extractFn: async () => ({
+        hasEvent: true,
+        title: 'メンテナンス',
+        allDay: false,
+        date: null,
+        endDate: null,
+        startDateTime: '2026-12-30T00:00:00+09:00',
+        endDateTime: '2026-12-30T01:00:00+09:00',
+      }),
+    });
+
+    assert.strictEqual(result.allDay, false);
+    assert.strictEqual(result.date, null);
+    assert.strictEqual(result.startDateTime, '2026-12-29T15:00:00.000Z');
+  });
+
+  it('should extract multiple events from a multi-line message and coerce timeless lines to all-day', async () => {
+    const message = [
+      '来週の時間割です。',
+      '11/09（月）12:10〜より地殻変動対応訓練を実施予定',
+      '11/11（水）担任は病院休暇で不在',
+    ].join('\n');
+
+    const result = await extractEventsFromText(message, {
+      referenceDate: new Date('2026-11-05T10:00:00+09:00'),
+      env: { MOCK_GEMINI: 'false' },
+      extractFn: async () => ({
+        hasEvent: true,
+        events: [
+          {
+            title: '地殻変動対応訓練',
+            allDay: false,
+            date: null,
+            endDate: null,
+            startDateTime: '2026-11-09T12:10:00+09:00',
+            endDateTime: '2026-11-09T13:10:00+09:00',
+          },
+          {
+            title: '担任は病院休暇で不在',
+            allDay: false,
+            date: null,
+            endDate: null,
+            startDateTime: '2026-11-11T00:00:00+09:00',
+            endDateTime: '2026-11-11T01:00:00+09:00',
+          },
+        ],
+      }),
+    });
+
+    assert.strictEqual(result.hasEvent, true);
+    assert.strictEqual(result.events.length, 2);
+    assert.strictEqual(result.events[0].title, '地殻変動対応訓練');
+    assert.strictEqual(result.events[0].allDay, false);
+    assert.strictEqual(result.events[1].title, '担任は病院休暇で不在');
+    assert.strictEqual(result.events[1].allDay, true);
+    assert.strictEqual(result.events[1].date, '2026-11-11');
   });
 });

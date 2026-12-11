@@ -2,7 +2,7 @@
 
 - **対象サブシステム**: Slack 予定登録 Bot（`apps/message-calendar-bot/`）
 - **参照すべき要件定義書**: [`docs/specs/message-calendar-bot-requirements.md`](../specs/message-calendar-bot-requirements.md)
-- **採用モデル・UI 方針**: `gemini-3.5-flash-lite`（日常開発は `MOCK_GEMINI=true`）、GUI ファースト（スラッシュコマンド禁止）、DB 管理の複数カレンダー選択・`✅` 付与・重複登録防止・Slack 上での予定削除（MVP）
+- **採用モデル・UI 方針**: `gemini-3.5-flash-lite`（日常開発は `MOCK_GEMINI=true`、タイムアウト制御あり）、GUI ファースト（スラッシュコマンド禁止）、DB 管理の複数共有カレンダー＋既定設定・`✅` 付与・重複登録防止・類似予定確認・Slack 上での予定削除＆削除依頼モーダル
 
 ---
 
@@ -12,42 +12,46 @@
 
 | 担当 | 担当ディレクトリ | 担当領域 |
 | :--- | :--- | :--- |
-| **メンバー C** | `apps/message-calendar-bot/listeners/`<br>`apps/message-calendar-bot/manifest.json`<br>`tests/message-calendar-bot/`（リスナーテスト） | `📅`/`📆` リアクション検知（`reaction-added.js`）、登録先カレンダー選択ボタン UI・アクション（`actions/`）、`✅` スタンプ付与、予定削除ボタン UI、スレッド返信 |
-| **メンバー D** | `apps/message-calendar-bot/services/`<br>`tests/message-calendar-bot/`（サービステスト） | `lib/gemini.js` 呼び出し（プロンプト・JSON スキーマ設計）、`lib/google-calendar.js` 連携、同一メッセージ重複登録チェック、登録者本人 / Primary Owner の削除権限チェック |
+| **メンバー C** | `apps/message-calendar-bot/listeners/`<br>`apps/message-calendar-bot/manifest.json`<br>`tests/message-calendar-bot/`（リスナーテスト） | `📅`/`📆`/`🗓️` リアクション検知（`reaction-added.js`）、カレンダー選択・類似予定確認・予定削除・削除依頼ボタン（`actions/`）、削除依頼モーダル（`views/`）、`✅` スタンプ付与、スレッド返信 |
+| **メンバー D** | `apps/message-calendar-bot/services/`<br>`tests/message-calendar-bot/`（サービステスト） | `lib/gemini.js` 呼び出し（プロンプト・JSON 検証・キーワード抽出）、`lib/google-calendar.js` 連携（複数共有カレンダー・既定自動登録・類似予定検索）、重複登録チェック、削除権限チェック（登録者本人 / Primary Owner） |
 
 ---
 
 ## 2. ステップ別 進め方
 
-### Step 0：ローカル環境準備 ＆ 未確定事項（TBD）の確定（Day 1）
-1. **ローカル環境のセットアップ**（詳細は [`README.md`](../../README.md) 第 4 章参照）:
-   - `npm install`、XAMPP MySQL 起動、`npx prisma migrate deploy --config prisma7.config.ts`
+### Step 0：ローカル環境準備 ＆ 未確定事項（TBD）の確定（完了済み）
+1. **ローカル環境のセットアップ・最新同期**（詳細は [`README.md`](../../README.md) 第 4 章参照）:
+   - `npm install`、XAMPP MySQL 起動、`npx prisma migrate deploy --config prisma7.config.ts`、`npx prisma generate --config prisma7.config.ts`
    - 自分専用の個人テスト用 Slack App（Socket Mode）を作成し、`.env` に `MESSAGE_CALENDAR_BOT_BOT_TOKEN` / `MESSAGE_CALENDAR_BOT_APP_TOKEN` を設定（※ OAuth 用 `*_CLIENT_ID` 等は `YOUR_...` のままにする）。
-   - `.env` に **`MOCK_GEMINI=true`** を設定し、`npm run dev` で起動することを確認する。
-2. **メンバー C・D ＋ リーダーで TBD を確定** し、[`docs/specs/message-calendar-bot-requirements.md`](../specs/message-calendar-bot-requirements.md) へ追記する：
-   - [ ] 複数カレンダーの DB 物理設計（新規テーブル作成 vs 既存テーブル拡張 → **Prisma スキーマ変更とマイグレーション作成はリーダーと連携**）
-   - [ ] Gemini へ渡すプロンプトと抽出 JSON スキーマ（タイトル・開始/終了日時・終日・場所・説明など）
-   - [ ] カレンダー選択ボタン・完了通知・削除確認のメッセージ文面
-   - [ ] 同一メッセージ重複判定キー（`channelId` + `messageTs` 等）と削除後の再登録仕様
+   - `.env` に **`MOCK_GEMINI=true`** およびタイムアウト設定（`GEMINI_TIMEOUT_MS=30000`, `GEMINI_MAX_ATTEMPTS=2`, `GOOGLE_API_TIMEOUT_MS=20000`）を設定し、`npm run dev` で起動することを確認する。
+2. **メンバー C・D ＋ リーダーでの TBD 確定**（[`docs/specs/message-calendar-bot-requirements.md`](../specs/message-calendar-bot-requirements.md) へ反映済み）：
+   - [x] 複数共有カレンダーの DB 物理設計（`WorkspaceCalendar` / `CalendarEventRegistration` を `20261127120000_message_calendar_bot` で追加済み・旧単一設定へのフォールバック廃止）
+   - [x] Gemini へ渡すプロンプトと抽出 JSON スキーマ（`event-extraction.js` に実装済み：`title` / 日時 / `location` / `description` / `keywords`）
+   - [x] カレンダー選択・既定自動登録・類似予定確認・完了通知・削除・削除依頼モーダルの UI と文面
+   - [x] 同一メッセージ重複判定キー（`workspaceId` + `channelId` + `messageTs` かつ `status='registered'` または `✅`）と削除後の再登録仕様
 
-### Step 1：完全モックによる MVP 一気通貫疎通（Day 1〜4）
-`.env` を **`MOCK_GEMINI=true`** にしたまま、外部 AI 通信なしで以下の全フローをテスト用 Slack ワークスペースで通します。
+### Step 1：MVP ＋ 類似予定確認・削除依頼の実装と単体テスト（PR #11 で完了済み）
+以下は PR #11 で実装および単体テスト（`tests/message-calendar-bot/`, `tests/lib/`）が完了しています。
+- [x] **AI 抽出・登録サービス（`services/`）**: `event-extraction.js`（基準日解釈・日付照合・リトライ/タイムアウト制御）、`registration-service.js`（同時実行ロック・既定カレンダー自動登録・類似予定確認・削除権限チェック・削除依頼モーダル処理）。
+- [x] **Slack リスナー（`listeners/`）**: `reaction-added.js`、`actions/calendar-actions.js`、`views/delete-request.js`、App Home 共有カレンダー管理 UI（`lib/slack-setup-ui.js`）。
+- [x] **単体テスト**: `npm test` 全件 PASS を確認済み。
 
-1. **メンバー D（`services/`）**:
-   - `lib/gemini.js` の `extractEventFromMessage()` を使ってモック JSON を受け取り、カレンダー登録用データへ整形するサービスを作成。
-   - 重複チェック・Google カレンダー登録（`lib/google-calendar.js`）・削除権限判定（登録者本人または Primary Owner）の関数を実装し、モックを使った単体テストを作成。
-2. **メンバー C（`listeners/`）**:
-   - `reaction-added.js` で `📅`/`📆` リアクションを検知 → メッセージ取得 → メンバー D のサービス呼び出し → カレンダー選択ボタンをスレッド投稿。
-   - ボタン押下アクション（`actions/`）で `await ack()` → 登録実行 → 元メッセージへ `✅` リアクション付与 → 削除ボタン付き完了返信。
-   - 削除ボタン押下アクションで `await ack()` → 権限チェック → カレンダーから削除 → 完了通知。
-3. **Day 4 ゴール**: `MOCK_GEMINI=true` の状態で、Slack メッセージに 📅 を押してから「カレンダー選択 → テストカレンダー登録 → `✅` 付与 → 削除ボタンで削除」までが一通り動くこと。
-
-### Step 2：開発用無料枠キー ＆ 架空データでのプロンプト検証（Day 5〜7）
-1. `.env` を `MOCK_GEMINI=false` に変更し、開発用無料枠の `GEMINI_API_KEY` と `GEMINI_MODEL=gemini-3.5-flash-lite` を設定する。
-2. **完全な架空のイベント告知メッセージ**（例：「来週金曜 15時から架空テスト会議を行います」）をテスト用 Slack チャンネルへ投稿し、日時抽出・終日判定・曖昧表現の補完精度を検証・チューニングする。
+### Step 2：新設定での実連携・結合動作確認（現在のフェーズ）
+1. `.env` を `MOCK_GEMINI=false` に変更し、開発用無料枠の `GEMINI_API_KEY`・`GEMINI_MODEL=gemini-3.5-flash-lite`・各種タイムアウト設定を有効にする。
+2. **完全な架空のイベント告知メッセージ**（例：「来週金曜 15時から架空テスト会議を行います 場所：会議室A」）を使い、テスト用 Slack ワークスペースで以下を一通り結合検証する：
+   - [ ] App Home からの共有カレンダー追加・編集・既定切替・削除
+   - [ ] 既定カレンダー設定時の自動登録 vs 未設定（複数件）時のボタン選択
+   - [ ] 同一メッセージへの再リアクション時の案内表示（無言にならないこと）
+   - [ ] 類似予定（時間重複・キーワード一致）の検知と「前のを削除して登録」「このまま登録」「登録しない」の挙動
+   - [ ] 登録者本人／Primary Owner による削除、および別ユーザーからの削除依頼モーダル送信
+   - [ ] タイムアウト時・カレンダー未設定時・予定なしメッセージ時のスレッド案内文
 
 > [!CAUTION]
 > **無料枠 API キーでの検証時は、本物の学内連絡メッセージや生徒・教員の実名を含む投稿を絶対に入力しないでください。**
+
+### Step 3：仕上げ ＆ 本番 OAuth 配布準備
+- [ ] 不要な初期雛形（`apps/message-calendar-bot/listeners/messages/sample-message.js` 等）の存廃確認・整理。
+- [ ] 本番 OAuth 配布モードでのインストール直後ウェルカム DM（「初期設定をはじめる」→ 共有カレンダー追加モーダル）と App Home 表示の最終確認。
 
 ---
 
