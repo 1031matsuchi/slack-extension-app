@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, it, mock } from 'node:test';
 import {
   ACTION_DELETE_SHARED_CALENDAR,
+  ACTION_OPEN_CALENDAR_MANAGER,
   ACTION_OPEN_REMINDER_CHANNEL,
   ACTION_OPEN_SETTINGS,
   ACTION_OPEN_SHARED_CALENDAR,
   ACTION_SELECT_SCHEDULE_DATE,
   buildAppHomeView,
+  buildCalendarManagerModal,
   buildReminderChannelModal,
   buildSettingsModal,
   buildSharedCalendarModal,
@@ -282,8 +284,9 @@ describe('slack-setup-ui', () => {
     assert(!sharedSection.text.text.includes('shared@group.calendar.google.com'));
     assert(sharedSection.text.text.includes('全体行事'));
     assert(sharedSection.text.text.includes('★既定'));
-    assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
-    // 削除ボタンはホームタブではなく編集モーダル内に配置する
+    // ホームタブには「カレンダー設定の編集」ボタンのみを配置し、個別編集・削除ボタンはモーダル側へ集約する
+    assert(serialized.includes(ACTION_OPEN_CALENDAR_MANAGER));
+    assert(!serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
     assert(!serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
   });
 
@@ -344,7 +347,8 @@ describe('slack-setup-ui', () => {
 
     const serialized = JSON.stringify(view);
     assert(serialized.includes('未登録'));
-    assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
+    assert(serialized.includes(ACTION_OPEN_CALENDAR_MANAGER));
+    assert(!serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
     assert(!serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
   });
 
@@ -360,6 +364,7 @@ describe('slack-setup-ui', () => {
     const serialized = JSON.stringify(view);
     assert(!serialized.includes('予定追加用カレンダー'));
     assert(!serialized.includes('リマインド対象カレンダー'));
+    assert(!serialized.includes(ACTION_OPEN_CALENDAR_MANAGER));
     assert(!serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
   });
 
@@ -897,5 +902,97 @@ describe('slack-setup-ui', () => {
       logger: fakeLogger,
     });
     assert(JSON.stringify(fakeClient.views.publish.mock.calls[0].arguments[0].view).includes('2026-12-10の予定'));
+  });
+
+  it('should build calendar manager modal for populated and empty lists and handle 2-level modal flow', async () => {
+    const emptyModal = buildCalendarManagerModal({ calendars: [], includeDefaultOption: false });
+    assert.strictEqual(emptyModal.title.text, 'カレンダー設定');
+    assert(JSON.stringify(emptyModal).includes('まだ登録されていません'));
+    assert(JSON.stringify(emptyModal).includes(ACTION_OPEN_SHARED_CALENDAR));
+
+    const populatedModal = buildCalendarManagerModal({
+      calendars: [{ googleCalendarId: 'cal-1@group.calendar.google.com', label: '全体行事', isDefault: true }],
+      includeDefaultOption: true,
+    });
+    assert(JSON.stringify(populatedModal).includes('全体行事 ★既定'));
+    assert.strictEqual(populatedModal.blocks[0].accessory.action_id, ACTION_OPEN_SHARED_CALENDAR);
+
+    const reminderModal = buildCalendarManagerModal({
+      calendars: [{ googleCalendarId: 'cal-1@group.calendar.google.com', label: '全体行事', isDefault: true }],
+      includeDefaultOption: false,
+    });
+    assert(!JSON.stringify(reminderModal).includes('★既定'));
+
+    const app = createMockApp();
+    fakeClient.views.push = mock.fn(async () => ({ ok: true }));
+    fakeClient.views.update = mock.fn(async () => ({ ok: true }));
+    const getRowsMock = mock.fn(async () => [
+      { googleCalendarId: 'cal-1@group.calendar.google.com', label: '全体行事', isDefault: false },
+    ]);
+    const upsertMock = mock.fn(async () => ({}));
+
+    registerSetupUiListeners(
+      app,
+      { appName: 'calendar-reminder-bot', includeReminderOptions: true, includeSharedCalendars: true },
+      {
+        getWorkspaceCalendarConfig: mock.fn(async () => null),
+        getWorkspaceCalendarRows: getRowsMock,
+        getReminderCalendars: mock.fn(async () => []),
+        upsertWorkspaceCalendar: upsertMock,
+        env: {},
+      },
+    );
+
+    // 1. ホームタブ「カレンダー設定の編集」→ views.open で 1 階層目一覧モーダルを開く
+    const openManagerHandler = app.handlers.actions.get(ACTION_OPEN_CALENDAR_MANAGER);
+    await openManagerHandler({
+      ack: mock.fn(async () => {}),
+      body: { trigger_id: 'TRIG_MGR', team: { id: 'W40' } },
+      context: { teamId: 'W40' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].view.title.text, 'カレンダー設定');
+
+    // 2. 1 階層目モーダル内の「編集」→ views.push で 2 階層目編集モーダルを重ねる
+    const openEditHandler = app.handlers.actions.get(ACTION_OPEN_SHARED_CALENDAR);
+    await openEditHandler({
+      ack: mock.fn(async () => {}),
+      body: {
+        trigger_id: 'TRIG_EDIT',
+        team: { id: 'W40' },
+        view: { id: 'V_MGR_1' },
+        actions: [{ value: JSON.stringify({ mode: 'edit', calendarId: 'cal-1@group.calendar.google.com' }) }],
+      },
+      context: { teamId: 'W40' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(fakeClient.views.push.mock.callCount(), 1);
+    const pushedView = fakeClient.views.push.mock.calls[0].arguments[0].view;
+    assert.strictEqual(pushedView.title.text, 'カレンダーを編集');
+    assert(pushedView.private_metadata.includes('"parentViewId":"V_MGR_1"'));
+
+    // 3. 2 階層目で保存すると 1 階層目一覧モーダル（V_MGR_1）とホームタブの両方が最新化される
+    const submitHandler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);
+    await submitHandler({
+      ack: mock.fn(async () => {}),
+      body: { team: { id: 'W40' }, user: { id: 'U40' } },
+      context: { teamId: 'W40' },
+      view: {
+        private_metadata: pushedView.private_metadata,
+        state: {
+          values: {
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '全体行事（更新）' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(fakeClient.views.update.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.update.mock.calls[0].arguments[0].view_id, 'V_MGR_1');
+    assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
   });
 });
