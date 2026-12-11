@@ -158,7 +158,7 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.open.mock.callCount(), 1);
     const opened = fakeClient.views.open.mock.calls[0].arguments[0].view;
     assert.strictEqual(opened.callback_id, VIEW_SHARED_CALENDAR_MODAL);
-    assert.strictEqual(opened.title.text, '共有カレンダーを追加');
+    assert.strictEqual(opened.title.text, 'カレンダーを追加');
   });
 
   it('should ack, save config, and refresh Home view on modal submit', async () => {
@@ -274,9 +274,11 @@ describe('slack-setup-ui', () => {
     });
 
     const serialized = JSON.stringify(view);
-    const sharedSection = view.blocks.find((block) => block.type === 'section' && block.text?.text?.includes('*共有カレンダー*'));
+    const sharedSection = view.blocks.find(
+      (block) => block.type === 'section' && block.text?.text?.includes('*予定追加用カレンダー*'),
+    );
     assert(sharedSection);
-    // 共有カレンダー一覧のテキストにはアドレスを表示せず表示名のみ表示する
+    // カレンダー一覧のテキストにはアドレスを表示せず表示名のみ表示する
     assert(!sharedSection.text.text.includes('shared@group.calendar.google.com'));
     assert(sharedSection.text.text.includes('全体行事'));
     assert(sharedSection.text.text.includes('★既定'));
@@ -300,9 +302,9 @@ describe('slack-setup-ui', () => {
     assert(!serialized.includes('連携中の Google カレンダーID'));
     assert(!serialized.includes('legacy@group.calendar.google.com'));
     assert(!serialized.includes(ACTION_OPEN_SETTINGS));
-    // 共有カレンダー欄は表示される
-    assert(serialized.includes('共有カレンダー'));
-    assert(serialized.includes('shared@group.calendar.google.com'));
+    // 予定追加用カレンダー欄は表示される
+    assert(serialized.includes('予定追加用カレンダー'));
+    assert(serialized.includes('全体行事'));
   });
 
   it('should show the default auto-registration hint when a default shared calendar exists', () => {
@@ -356,14 +358,15 @@ describe('slack-setup-ui', () => {
     });
 
     const serialized = JSON.stringify(view);
-    assert(!serialized.includes('共有カレンダー'));
+    assert(!serialized.includes('予定追加用カレンダー'));
+    assert(!serialized.includes('リマインド対象カレンダー'));
     assert(!serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
   });
 
   it('should build shared-calendar modal for add and edit modes', () => {
     const addModal = buildSharedCalendarModal({ mode: 'add' });
     assert.strictEqual(addModal.callback_id, VIEW_SHARED_CALENDAR_MODAL);
-    assert.strictEqual(addModal.title.text, '共有カレンダーを追加');
+    assert.strictEqual(addModal.title.text, 'カレンダーを追加');
     assert(addModal.private_metadata.includes('"mode":"add"'));
     // 追加時はカレンダーIDの入力欄があり、削除ボタンは出ない
     assert(addModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
@@ -373,7 +376,7 @@ describe('slack-setup-ui', () => {
       mode: 'edit',
       calendar: { googleCalendarId: 'shared@group.calendar.google.com', label: '全体行事', isDefault: true },
     });
-    assert.strictEqual(editModal.title.text, '共有カレンダーを編集');
+    assert.strictEqual(editModal.title.text, 'カレンダーを編集');
     assert(editModal.private_metadata.includes('"mode":"edit"'));
     // 編集時はカレンダーIDが入力欄ではなく表示のみになり、削除ボタンが配置される
     assert(!editModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
@@ -408,10 +411,10 @@ describe('slack-setup-ui', () => {
       logger: fakeLogger,
     });
 
-    assert.deepEqual(getRowsMock.mock.calls[0].arguments, ['W1']);
+    assert.deepEqual(getRowsMock.mock.calls[0].arguments, ['W1', undefined, { appName: 'message-calendar-bot' }]);
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
     const published = fakeClient.views.publish.mock.calls[0].arguments[0].view;
-    assert(JSON.stringify(published).includes('shared@group.calendar.google.com'));
+    assert(JSON.stringify(published).includes('全体行事'));
   });
 
   it('should ack and open shared-calendar modal in add and edit modes', async () => {
@@ -438,7 +441,7 @@ describe('slack-setup-ui', () => {
       logger: fakeLogger,
     });
     assert.strictEqual(ackMock.mock.callCount(), 1);
-    assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].view.title.text, '共有カレンダーを追加');
+    assert.strictEqual(fakeClient.views.open.mock.calls[0].arguments[0].view.title.text, 'カレンダーを追加');
 
     // 編集モード（対象の行がモーダルに反映される）
     await handler({
@@ -452,7 +455,7 @@ describe('slack-setup-ui', () => {
       client: fakeClient,
       logger: fakeLogger,
     });
-    assert.strictEqual(fakeClient.views.open.mock.calls[1].arguments[0].view.title.text, '共有カレンダーを編集');
+    assert.strictEqual(fakeClient.views.open.mock.calls[1].arguments[0].view.title.text, 'カレンダーを編集');
     assert(JSON.stringify(fakeClient.views.open.mock.calls[1].arguments[0].view).includes('全体行事'));
   });
 
@@ -500,15 +503,14 @@ describe('slack-setup-ui', () => {
     });
 
     assert.strictEqual(fetchInfoMock.mock.callCount(), 1);
-    // 表示名が空の場合は Google カレンダーの名前が使われる
+    // 表示名が空の場合は Google カレンダーの名前が使われ、appName 付きで保存される
     assert.deepEqual(upsertMock.mock.calls[0].arguments, [
       'W3',
       {
+        appName: 'message-calendar-bot',
         googleCalendarId: 'shared@group.calendar.google.com',
         label: '全体行事カレンダー',
         isDefault: true,
-        isRegistrationTarget: true,
-        isReminderTarget: true,
       },
     ]);
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
@@ -596,11 +598,10 @@ describe('slack-setup-ui', () => {
     assert.deepEqual(upsertMock.mock.calls[0].arguments, [
       'W3',
       {
+        appName: 'message-calendar-bot',
         googleCalendarId: 'shared@group.calendar.google.com',
         label: '全体行事（新）',
         isDefault: false,
-        isRegistrationTarget: true,
-        isReminderTarget: true,
       },
     ]);
   });
@@ -639,7 +640,12 @@ describe('slack-setup-ui', () => {
     });
 
     assert.strictEqual(ackMock.mock.callCount(), 1);
-    assert.deepEqual(deleteMock.mock.calls[0].arguments, ['W4', 'shared@group.calendar.google.com']);
+    assert.deepEqual(deleteMock.mock.calls[0].arguments, [
+      'W4',
+      'shared@group.calendar.google.com',
+      undefined,
+      { appName: 'message-calendar-bot' },
+    ]);
     assert.strictEqual(fakeClient.views.update.mock.callCount(), 1);
     assert.strictEqual(fakeClient.views.update.mock.calls[0].arguments[0].view_id, 'V_EDIT_1');
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
@@ -691,7 +697,7 @@ describe('slack-setup-ui', () => {
     assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('保存に失敗しました'));
   });
 
-  it('should render purpose badges, reminder-channel button, and datepicker schedule viewer when both flags are enabled', () => {
+  it('should render reminder calendar section, reminder-channel button, and datepicker schedule viewer for calendar-reminder-bot', () => {
     const view = buildAppHomeView({
       appName: 'calendar-reminder-bot',
       userId: 'U123',
@@ -703,23 +709,12 @@ describe('slack-setup-ui', () => {
         {
           googleCalendarId: 'all@group.calendar.google.com',
           label: '全体行事',
-          isDefault: true,
-          isRegistrationTarget: true,
-          isReminderTarget: true,
+          isDefault: false,
         },
         {
           googleCalendarId: 'rem@group.calendar.google.com',
           label: '配信専用',
           isDefault: false,
-          isRegistrationTarget: false,
-          isReminderTarget: true,
-        },
-        {
-          googleCalendarId: 'off@group.calendar.google.com',
-          label: '休止中',
-          isDefault: false,
-          isRegistrationTarget: false,
-          isReminderTarget: false,
         },
       ],
       selectedDate: '2026-12-08',
@@ -739,8 +734,10 @@ describe('slack-setup-ui', () => {
     const serialized = JSON.stringify(view);
     assert(serialized.includes(ACTION_OPEN_REMINDER_CHANNEL));
     assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
-    assert(serialized.includes('[追加対象] [リマインド対象]'));
-    assert(serialized.includes('_対象外_'));
+    assert(serialized.includes('*リマインド対象カレンダー*'));
+    assert(!serialized.includes('[追加対象]'));
+    assert(!serialized.includes('[リマインド対象]'));
+    assert(!serialized.includes('★既定'));
     assert(serialized.includes('【終日】 テスト終日'));
     assert(serialized.includes('15:00〜16:00 職員会議 （場所: 会議室）'));
     assert(!serialized.includes('テスト終日 [全体行事]'));
@@ -799,20 +796,18 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
   });
 
-  it('should save individual purpose checkboxes from shared-calendar modal', async () => {
+  it('should omit default checkbox and save with calendar-reminder-bot appName', async () => {
     const editModal = buildSharedCalendarModal({
       mode: 'edit',
+      includeDefaultOption: false,
       calendar: {
         googleCalendarId: 'rem@group.calendar.google.com',
         label: '配信専用',
         isDefault: false,
-        isRegistrationTarget: false,
-        isReminderTarget: true,
       },
     });
-    const purposeBlock = editModal.blocks.find((b) => b.block_id === 'shared_calendar_purpose_block');
-    assert.strictEqual(purposeBlock.element.initial_options.length, 1);
-    assert.strictEqual(purposeBlock.element.initial_options[0].value, 'is_reminder_target');
+    assert(!editModal.blocks.some((b) => b.block_id === 'shared_calendar_default_block'));
+    assert(!editModal.blocks.some((b) => b.block_id === 'shared_calendar_purpose_block'));
 
     const app = createMockApp();
     const upsertMock = mock.fn(async () => ({}));
@@ -838,10 +833,6 @@ describe('slack-setup-ui', () => {
         state: {
           values: {
             shared_calendar_label_block: { shared_calendar_label_input: { value: '配信専用' } },
-            shared_calendar_default_block: { shared_calendar_default_input: { selected_options: [] } },
-            shared_calendar_purpose_block: {
-              shared_calendar_purpose_input: { selected_options: [{ value: 'is_reminder_target' }] },
-            },
           },
         },
       },
@@ -852,11 +843,10 @@ describe('slack-setup-ui', () => {
     assert.deepEqual(upsertMock.mock.calls[0].arguments, [
       'W20',
       {
+        appName: 'calendar-reminder-bot',
         googleCalendarId: 'rem@group.calendar.google.com',
         label: '配信専用',
         isDefault: false,
-        isRegistrationTarget: false,
-        isReminderTarget: true,
       },
     ]);
   });
