@@ -732,6 +732,12 @@ describe('slack-setup-ui', () => {
     });
 
     const serialized = JSON.stringify(view);
+    const headers = view.blocks.filter((block) => block.type === 'header').map((block) => block.text.text);
+    assert.deepEqual(headers, ['予定の確認（2026-12-08）', '設定']);
+    assert.strictEqual(
+      view.blocks.filter((block) => block.type === 'divider').length,
+      1,
+    );
     assert(serialized.includes(ACTION_OPEN_REMINDER_CHANNEL));
     assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
     assert(serialized.includes('*リマインド対象カレンダー*'));
