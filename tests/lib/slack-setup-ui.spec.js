@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
 import { beforeEach, describe, it, mock } from 'node:test';
 import {
-  ACTION_CHECK_TODAY,
   ACTION_DELETE_SHARED_CALENDAR,
   ACTION_OPEN_REMINDER_CHANNEL,
   ACTION_OPEN_SETTINGS,
   ACTION_OPEN_SHARED_CALENDAR,
   ACTION_SELECT_SCHEDULE_DATE,
-  ACTION_SHIFT_SCHEDULE_DATE_NEXT,
-  ACTION_SHIFT_SCHEDULE_DATE_PREV,
-  ACTION_SHIFT_SCHEDULE_DATE_TODAY,
   buildAppHomeView,
   buildReminderChannelModal,
   buildSettingsModal,
@@ -75,7 +71,7 @@ describe('slack-setup-ui', () => {
     assert(serialized.includes('<#C999>'));
     assert(serialized.includes('bot@project.iam.gserviceaccount.com'));
     assert(serialized.includes(ACTION_OPEN_SETTINGS));
-    assert(serialized.includes(ACTION_CHECK_TODAY));
+    assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
   });
 
   it('should build settings modal with channel selector only when includeReminderChannel is true', () => {
@@ -212,31 +208,6 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
   });
 
-  it('should fetch today events and DM user on ACTION_CHECK_TODAY', async () => {
-    const app = createMockApp();
-    const ackMock = mock.fn(async () => {});
-    const getEventsMock = mock.fn(async () => [{ summary: '全体会議', start: { date: '2026-11-17' } }]);
-
-    registerSetupUiListeners(
-      app,
-      { appName: 'calendar-reminder-bot', includeReminderOptions: true },
-      { getUpcomingEvents: getEventsMock, targetDate: '2026-11-17T09:00:00+09:00' },
-    );
-
-    const handler = app.handlers.actions.get(ACTION_CHECK_TODAY);
-    await handler({
-      ack: ackMock,
-      body: { user: { id: 'U9' }, team: { id: 'W9' } },
-      context: { teamId: 'W9' },
-      client: fakeClient,
-      logger: fakeLogger,
-    });
-
-    assert.strictEqual(ackMock.mock.callCount(), 1);
-    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
-    assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('全体会議'));
-  });
-
   it('should log error when action handler throws exception', async () => {
     const app = createMockApp();
     const testError = new Error('views.open failed');
@@ -303,12 +274,15 @@ describe('slack-setup-ui', () => {
     });
 
     const serialized = JSON.stringify(view);
-    assert(serialized.includes('共有カレンダー'));
-    assert(serialized.includes('shared@group.calendar.google.com'));
-    assert(serialized.includes('全体行事'));
-    assert(serialized.includes('★既定'));
+    const sharedSection = view.blocks.find((block) => block.type === 'section' && block.text?.text?.includes('*共有カレンダー*'));
+    assert(sharedSection);
+    // 共有カレンダー一覧のテキストにはアドレスを表示せず表示名のみ表示する
+    assert(!sharedSection.text.text.includes('shared@group.calendar.google.com'));
+    assert(sharedSection.text.text.includes('全体行事'));
+    assert(sharedSection.text.text.includes('★既定'));
     assert(serialized.includes(ACTION_OPEN_SHARED_CALENDAR));
-    assert(serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
+    // 削除ボタンはホームタブではなく編集モーダル内に配置する
+    assert(!serialized.includes(ACTION_DELETE_SHARED_CALENDAR));
   });
 
   it('should hide the legacy calendar status and settings button when includeSharedCalendars is true', () => {
@@ -391,8 +365,9 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(addModal.callback_id, VIEW_SHARED_CALENDAR_MODAL);
     assert.strictEqual(addModal.title.text, '共有カレンダーを追加');
     assert(addModal.private_metadata.includes('"mode":"add"'));
-    // 追加時はカレンダーIDの入力欄がある
+    // 追加時はカレンダーIDの入力欄があり、削除ボタンは出ない
     assert(addModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
+    assert(!JSON.stringify(addModal).includes(ACTION_DELETE_SHARED_CALENDAR));
 
     const editModal = buildSharedCalendarModal({
       mode: 'edit',
@@ -400,9 +375,10 @@ describe('slack-setup-ui', () => {
     });
     assert.strictEqual(editModal.title.text, '共有カレンダーを編集');
     assert(editModal.private_metadata.includes('"mode":"edit"'));
-    // 編集時はカレンダーIDが入力欄ではなく表示のみになる
+    // 編集時はカレンダーIDが入力欄ではなく表示のみになり、削除ボタンが配置される
     assert(!editModal.blocks.some((block) => block.block_id === 'shared_calendar_id_block'));
     assert(JSON.stringify(editModal).includes('shared@group.calendar.google.com'));
+    assert(JSON.stringify(editModal).includes(ACTION_DELETE_SHARED_CALENDAR));
     // 既定のカレンダーはチェックボックスの初期値に入る
     const defaultBlock = editModal.blocks.find((block) => block.block_id === 'shared_calendar_default_block');
     assert.strictEqual(defaultBlock.element.initial_options.length, 1);
@@ -647,12 +623,14 @@ describe('slack-setup-ui', () => {
       },
     );
 
+    fakeClient.views.update = mock.fn(async () => ({ ok: true }));
     const handler = app.handlers.actions.get(ACTION_DELETE_SHARED_CALENDAR);
     await handler({
       ack: ackMock,
       body: {
         team: { id: 'W4' },
         user: { id: 'U4' },
+        view: { id: 'V_EDIT_1' },
         actions: [{ value: JSON.stringify({ calendarId: 'shared@group.calendar.google.com' }) }],
       },
       context: { teamId: 'W4' },
@@ -662,6 +640,8 @@ describe('slack-setup-ui', () => {
 
     assert.strictEqual(ackMock.mock.callCount(), 1);
     assert.deepEqual(deleteMock.mock.calls[0].arguments, ['W4', 'shared@group.calendar.google.com']);
+    assert.strictEqual(fakeClient.views.update.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.update.mock.calls[0].arguments[0].view_id, 'V_EDIT_1');
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
     assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 1);
     assert(fakeClient.chat.postMessage.mock.calls[0].arguments[0].text.includes('全体行事'));
@@ -759,9 +739,6 @@ describe('slack-setup-ui', () => {
     const serialized = JSON.stringify(view);
     assert(serialized.includes(ACTION_OPEN_REMINDER_CHANNEL));
     assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
-    assert(serialized.includes(ACTION_SHIFT_SCHEDULE_DATE_PREV));
-    assert(serialized.includes(ACTION_SHIFT_SCHEDULE_DATE_TODAY));
-    assert(serialized.includes(ACTION_SHIFT_SCHEDULE_DATE_NEXT));
     assert(serialized.includes('[追加対象] [リマインド対象]'));
     assert(serialized.includes('_対象外_'));
     assert(serialized.includes('【終日】 テスト終日'));
@@ -924,35 +901,5 @@ describe('slack-setup-ui', () => {
       logger: fakeLogger,
     });
     assert(JSON.stringify(fakeClient.views.publish.mock.calls[0].arguments[0].view).includes('2026-12-10の予定'));
-
-    // 「翌日 ▶」ボタンで 2026-12-11 を表示
-    const nextHandler = app.handlers.actions.get(ACTION_SHIFT_SCHEDULE_DATE_NEXT);
-    await nextHandler({
-      ack: mock.fn(async () => {}),
-      body: {
-        team: { id: 'W30' },
-        user: { id: 'U30' },
-        actions: [{ value: JSON.stringify({ targetDate: '2026-12-11' }) }],
-      },
-      context: { teamId: 'W30' },
-      client: fakeClient,
-      logger: fakeLogger,
-    });
-    assert(JSON.stringify(fakeClient.views.publish.mock.calls[1].arguments[0].view).includes('2026-12-11の予定'));
-
-    // 「今日」ボタンで targetDate（2026-12-08）に戻る
-    const todayHandler = app.handlers.actions.get(ACTION_SHIFT_SCHEDULE_DATE_TODAY);
-    await todayHandler({
-      ack: mock.fn(async () => {}),
-      body: {
-        team: { id: 'W30' },
-        user: { id: 'U30' },
-        actions: [{ value: JSON.stringify({ mode: 'today' }) }],
-      },
-      context: { teamId: 'W30' },
-      client: fakeClient,
-      logger: fakeLogger,
-    });
-    assert(JSON.stringify(fakeClient.views.publish.mock.calls[2].arguments[0].view).includes('2026-12-08の予定'));
   });
 });
