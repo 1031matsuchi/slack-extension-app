@@ -994,5 +994,23 @@ describe('slack-setup-ui', () => {
     assert.strictEqual(fakeClient.views.update.mock.callCount(), 1);
     assert.strictEqual(fakeClient.views.update.mock.calls[0].arguments[0].view_id, 'V_MGR_1');
     assert.strictEqual(fakeClient.views.publish.mock.callCount(), 1);
+
+    // 4. 編集時に表示名を空欄のまま保存した場合は calendarId へフォールバックする
+    await submitHandler({
+      ack: mock.fn(async () => {}),
+      body: { team: { id: 'W40' }, user: { id: 'U40' } },
+      context: { teamId: 'W40' },
+      view: {
+        private_metadata: pushedView.private_metadata,
+        state: {
+          values: {
+            shared_calendar_label_block: { shared_calendar_label_input: { value: '   ' } },
+          },
+        },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(upsertMock.mock.calls[1].arguments[1].label, 'cal-1@group.calendar.google.com');
   });
 });
