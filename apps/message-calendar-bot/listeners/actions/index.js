@@ -17,8 +17,12 @@ import {
 
 export const register = (app) => {
   // チェックボックス／プルダウンの選択変更イベントを 3 秒以内に ack() して Slack の警告マークを防ぐ
-  app.action(INPUT_CALENDAR_SELECT, async ({ ack }) => {
-    await ack();
+  app.action(INPUT_CALENDAR_SELECT, async ({ ack, logger }) => {
+    try {
+      await ack();
+    } catch (error) {
+      logger?.error?.(error);
+    }
   });
   // 複数カレンダー登録確定ボタン（新UI）と旧単一ボタンの両方を selectCalendarCallback で処理する
   app.action(ACTION_SUBMIT_CALENDARS, (args) => selectCalendarCallback(args));

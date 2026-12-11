@@ -170,7 +170,7 @@ const startLoadingIndicator = async ({ client, channelId, messageTs, logger }) =
  * @param {Array<object>} [params.blocks] - Block Kit の blocks（任意）
  * @param {object} [params.logger] - ロガー
  * @param {boolean} [params.throwOnError=false] - true のとき最終的な投稿失敗を呼び出し元へ投げる
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} chat.update で既存メッセージを差し替えられた場合は true、新規投稿にフォールバックした場合は false
  */
 const replyOrUpdateLoading = async ({
   client,
@@ -192,7 +192,7 @@ const replyOrUpdateLoading = async ({
         unfurl_links: false,
         unfurl_media: false,
       });
-      return;
+      return true;
     } catch (error) {
       logger?.warn?.(`読み込み中メッセージの更新に失敗したため新規投稿します: ${error.message}`);
     }
@@ -213,6 +213,7 @@ const replyOrUpdateLoading = async ({
     }
     logger?.warn?.(`スレッド返信に失敗しました: ${error.message}`);
   }
+  return false;
 };
 
 /**
@@ -413,7 +414,11 @@ export const parseActionValue = (value) => {
  */
 const buildCalendarSelectBlocks = (event, calendars, base) => {
   const options = calendars.slice(0, 100).map((calendar) => ({
-    text: { type: 'plain_text', text: String(calendar.label ?? '').slice(0, 75), emoji: true },
+    text: {
+      type: 'plain_text',
+      text: String(calendar.label || calendar.googleCalendarId || 'カレンダー').slice(0, 75),
+      emoji: true,
+    },
     value: calendar.googleCalendarId,
   }));
 
@@ -772,7 +777,7 @@ export const registerToCalendar = async (
     registrantUserId: reactorUserId,
   };
   const finishStartedAt = startTimer();
-  await Promise.all([
+  const [, updatedInPlace] = await Promise.all([
     addCheckPromise,
     replyOrUpdateLoading({
       client,
@@ -787,7 +792,7 @@ export const registerToCalendar = async (
   ]);
   logger?.debug?.(`registerToCalendar: ✅付与＋完了通知 ${elapsedMs(finishStartedAt)}ms`);
 
-  return { registrationId, googleEventId, calendarId: calendar.googleCalendarId };
+  return { registrationId, googleEventId, calendarId: calendar.googleCalendarId, updatedInPlace };
 };
 
 /**
@@ -981,11 +986,11 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
     const targetCalendar = calendars.length === 1 ? calendars[0] : (calendars.find((cal) => cal.isDefault) ?? null);
     if (targetCalendar) {
       const results = [];
-      let pendingLoadingTs = loadingMessageTs;
       for (const extractedItem of extractedEvents) {
-        // 1件目の結果投稿で仮メッセージを chat.update で差し替え、2件目以降は新規投稿する
-        const currentLoadingTs = pendingLoadingTs;
-        pendingLoadingTs = null;
+        // 1件目の結果投稿で仮メッセージを chat.update で差し替え、外側の loadingMessageTs 自体をクリアする
+        // （2件目以降の例外で外側 catch に入った際、1件目の正常メッセージを上書きしないため）
+        const currentLoadingTs = loadingMessageTs;
+        loadingMessageTs = null;
         try {
           const similarStartedAt = startTimer();
           const similar = await findSimilarEventsSafe(
@@ -1073,10 +1078,10 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       return { outcome: 'processed-multiple', results };
     }
 
-    let pendingSelectLoadingTs = loadingMessageTs;
     for (const extractedItem of extractedEvents) {
-      const currentLoadingTs = pendingSelectLoadingTs;
-      pendingSelectLoadingTs = null;
+      // 1件目の差し替え時に外側の loadingMessageTs 自体をクリアし、2件目以降の例外で1件目を上書きしないようにする
+      const currentLoadingTs = loadingMessageTs;
+      loadingMessageTs = null;
       await replyOrUpdateLoading({
         client,
         channelId,
@@ -1218,7 +1223,7 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
       }
 
       const sourceMessageTs = body?.message?.ts ?? null;
-      await registerFn(
+      const registerResult = await registerFn(
         {
           workspaceId: value.workspaceId,
           channelId: value.channelId,
@@ -1233,8 +1238,9 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
         deps,
       );
 
-      // chat.update で選択メッセージを差し替えられなかった環境（テストのDI等）のみ respond で案内する
-      if (!sourceMessageTs || typeof client?.chat?.update !== 'function') {
+      // registerToCalendar 内で chat.update 差し替えが成功しなかった場合（失敗フォールバックや DI 時）のみ
+      // respond で元の選択メッセージを差し替え、確定ボタン付きメッセージが残らないようにする
+      if (!registerResult?.updatedInPlace) {
         await respond?.({
           text: `✅ ${formatEventSummary(value.event)} を「${calendar.label}」に登録しました。`,
           replace_original: true,
