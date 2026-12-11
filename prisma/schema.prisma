@@ -44,21 +44,20 @@ model WorkspaceCalendarConfig {
   @@map("workspace_calendar_configs")
 }
 
-// 3. ワークスペースごとの複数 Google カレンダー管理（message-calendar-bot / calendar-reminder-bot 共用）
-// 1ワークスペースに複数カレンダーを登録し、用途フラグで予定追加対象・リマインド対象を個別に制御する
+// 3. Bot×ワークスペースごとの複数 Google カレンダー管理
+// message-calendar-bot（予定追加用）と calendar-reminder-bot（リマインド対象）で独立して管理する
 model WorkspaceCalendar {
-  id                   Int      @id @default(autoincrement())                  // 主キー（自動採番ID）
-  workspaceId          String   @map("workspace_id")                           // 設定対象のSlackワークスペースID
-  googleCalendarId     String   @map("google_calendar_id")                     // 連携先のGoogleカレンダーID（メールアドレス形式など）
-  label                String   @map("label")                                  // Slackの選択ボタンや通知に表示する名称（例: 全体行事）
-  isDefault            Boolean  @default(false) @map("is_default")             // カレンダーが1件以上のとき自動選択される既定カレンダーかどうか
-  isRegistrationTarget Boolean  @default(true) @map("is_registration_target")  // message-calendar-bot の予定追加対象かどうか
-  isReminderTarget     Boolean  @default(true) @map("is_reminder_target")      // calendar-reminder-bot のリマインド対象かどうか
-  createdAt            DateTime @default(now()) @map("created_at")             // レコード作成日時
-  updatedAt            DateTime @updatedAt @map("updated_at")                  // レコード最終更新日時
+  id               Int      @id @default(autoincrement())        // 主キー（自動採番ID）
+  appName          String   @map("app_name")                     // 対象のSlackアプリ名（例: message-calendar-bot / calendar-reminder-bot）
+  workspaceId      String   @map("workspace_id")                 // 設定対象のSlackワークスペースID
+  googleCalendarId String   @map("google_calendar_id")           // 連携先のGoogleカレンダーID（メールアドレス形式など）
+  label            String   @map("label")                        // Slackの選択ボタンや一覧に表示する名称（例: 全体行事）
+  isDefault        Boolean  @default(false) @map("is_default")   // message-calendar-bot で自動選択される既定カレンダーかどうか
+  createdAt        DateTime @default(now()) @map("created_at")   // レコード作成日時
+  updatedAt        DateTime @updatedAt @map("updated_at")        // レコード最終更新日時
 
-  @@unique([workspaceId, googleCalendarId])
-  @@index([workspaceId])
+  @@unique([appName, workspaceId, googleCalendarId])
+  @@index([appName, workspaceId])
   @@map("workspace_calendars")
 }
 

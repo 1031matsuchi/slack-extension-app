@@ -619,8 +619,6 @@ describe('google-calendar', () => {
         googleCalendarId: 'cal-a@group.calendar.google.com',
         label: '全体行事',
         isDefault: true,
-        isRegistrationTarget: true,
-        isReminderTarget: true,
       },
     ]);
     // 管理画面用の行取得では従来の単一設定は見に行かない
@@ -649,7 +647,11 @@ describe('google-calendar', () => {
     assert.strictEqual(saved.googleCalendarId, 'new@group.calendar.google.com');
     assert.strictEqual(fakePrisma.workspaceCalendar.updateMany.mock.callCount(), 1);
     assert.deepEqual(fakePrisma.workspaceCalendar.upsert.mock.calls[0].arguments[0].where, {
-      workspaceId_googleCalendarId: { workspaceId: 'T100', googleCalendarId: 'new@group.calendar.google.com' },
+      appName_workspaceId_googleCalendarId: {
+        appName: 'message-calendar-bot',
+        workspaceId: 'T100',
+        googleCalendarId: 'new@group.calendar.google.com',
+      },
     });
   });
 
@@ -744,8 +746,6 @@ describe('google-calendar', () => {
         googleCalendarId: 'shared@group.calendar.google.com',
         label: '全体行事',
         isDefault: true,
-        isRegistrationTarget: true,
-        isReminderTarget: true,
       },
     ]);
   });
@@ -805,43 +805,38 @@ describe('google-calendar', () => {
     });
   });
 
-  it('should persist purpose flags in upsertWorkspaceCalendar and filter by purpose', async () => {
+  it('should isolate calendars by appName across message-calendar-bot and calendar-reminder-bot', async () => {
     const fakePrisma = {
       workspaceCalendar: {
         updateMany: mock.fn(async () => ({ count: 0 })),
         upsert: mock.fn(async (params) => ({ id: 10, ...params.create })),
-        findMany: mock.fn(async () => [
-          {
-            googleCalendarId: 'reg-only@group.calendar.google.com',
-            label: '予定追加専用',
-            isDefault: false,
-            isRegistrationTarget: true,
-            isReminderTarget: false,
-          },
-          {
-            googleCalendarId: 'rem-only@group.calendar.google.com',
-            label: 'リマインド専用',
-            isDefault: false,
-            isRegistrationTarget: false,
-            isReminderTarget: true,
-          },
-        ]),
+        findMany: mock.fn(async ({ where }) => {
+          if (where.appName === 'calendar-reminder-bot') {
+            return [{ googleCalendarId: 'rem-only@group.calendar.google.com', label: 'リマインド専用', isDefault: false }];
+          }
+          return [{ googleCalendarId: 'reg-only@group.calendar.google.com', label: '予定追加専用', isDefault: true }];
+        }),
       },
     };
 
     const saved = await upsertWorkspaceCalendar(
       'T100',
       {
+        appName: 'calendar-reminder-bot',
         googleCalendarId: 'rem-only@group.calendar.google.com',
         label: 'リマインド専用',
         isDefault: false,
-        isRegistrationTarget: false,
-        isReminderTarget: true,
       },
       fakePrisma,
     );
-    assert.strictEqual(saved.isRegistrationTarget, false);
-    assert.strictEqual(saved.isReminderTarget, true);
+    assert.strictEqual(saved.appName, 'calendar-reminder-bot');
+    assert.deepEqual(fakePrisma.workspaceCalendar.upsert.mock.calls[0].arguments[0].where, {
+      appName_workspaceId_googleCalendarId: {
+        appName: 'calendar-reminder-bot',
+        workspaceId: 'T100',
+        googleCalendarId: 'rem-only@group.calendar.google.com',
+      },
+    });
 
     const regCalendars = await getRegistrationCalendars('T100', fakePrisma);
     assert.deepEqual(
@@ -856,7 +851,7 @@ describe('google-calendar', () => {
     );
   });
 
-  it('should fall back to legacy WorkspaceCalendarConfig in getReminderCalendars only when no shared calendar rows exist', async () => {
+  it('should fall back to legacy WorkspaceCalendarConfig in getReminderCalendars only when no reminder calendar rows exist', async () => {
     const emptyRowsPrisma = {
       workspaceCalendar: { findMany: mock.fn(async () => []) },
       workspaceCalendarConfig: {
@@ -870,16 +865,14 @@ describe('google-calendar', () => {
     assert.strictEqual(fallback.length, 1);
     assert.strictEqual(fallback[0].googleCalendarId, 'legacy@group.calendar.google.com');
 
-    // 共有カレンダー行が存在して全件リマインド OFF の場合は旧設定へフォールバックしない
-    const allOffPrisma = {
+    // calendar-reminder-bot 専用の行が1件以上ある場合は旧設定へフォールバックしない
+    const registeredPrisma = {
       workspaceCalendar: {
         findMany: mock.fn(async () => [
           {
-            googleCalendarId: 'off@group.calendar.google.com',
-            label: '通知なし',
+            googleCalendarId: 'rem@group.calendar.google.com',
+            label: 'リマインド用',
             isDefault: false,
-            isRegistrationTarget: true,
-            isReminderTarget: false,
           },
         ]),
       },
@@ -890,9 +883,10 @@ describe('google-calendar', () => {
         })),
       },
     };
-    const allOffResult = await getReminderCalendars('T100', allOffPrisma);
-    assert.deepEqual(allOffResult, []);
-    assert.strictEqual(allOffPrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
+    const registeredResult = await getReminderCalendars('T100', registeredPrisma);
+    assert.strictEqual(registeredResult.length, 1);
+    assert.strictEqual(registeredResult[0].googleCalendarId, 'rem@group.calendar.google.com');
+    assert.strictEqual(registeredPrisma.workspaceCalendarConfig.findUnique.mock.callCount(), 0);
   });
 
   it('should aggregate events across multiple calendars, sort all-day first then by startTime, and isolate single calendar failures', async () => {
