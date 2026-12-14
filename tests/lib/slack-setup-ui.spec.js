@@ -636,7 +636,7 @@ describe('slack-setup-ui', () => {
       body: {
         team: { id: 'W4' },
         user: { id: 'U4' },
-        view: { id: 'V_EDIT_1' },
+        view: { id: 'V_EDIT_1', type: 'modal' },
         actions: [{ value: JSON.stringify({ calendarId: 'shared@group.calendar.google.com' }) }],
       },
       context: { teamId: 'W4' },
@@ -739,10 +739,7 @@ describe('slack-setup-ui', () => {
     const serialized = JSON.stringify(view);
     const headers = view.blocks.filter((block) => block.type === 'header').map((block) => block.text.text);
     assert.deepEqual(headers, ['予定の確認（2026-12-08）', '設定']);
-    assert.strictEqual(
-      view.blocks.filter((block) => block.type === 'divider').length,
-      1,
-    );
+    assert.strictEqual(view.blocks.filter((block) => block.type === 'divider').length, 1);
     assert(serialized.includes(ACTION_OPEN_REMINDER_CHANNEL));
     assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
     assert(serialized.includes('*リマインド対象カレンダー*'));
@@ -878,9 +875,7 @@ describe('slack-setup-ui', () => {
           {
             googleCalendarId: 'all@group.calendar.google.com',
             label: '全体行事',
-            isDefault: true,
-            isRegistrationTarget: true,
-            isReminderTarget: true,
+            isDefault: false,
           },
         ]),
         getReminderCalendars: mock.fn(async () => [
@@ -962,7 +957,7 @@ describe('slack-setup-ui', () => {
       body: {
         trigger_id: 'TRIG_EDIT',
         team: { id: 'W40' },
-        view: { id: 'V_MGR_1' },
+        view: { id: 'V_MGR_1', type: 'modal' },
         actions: [{ value: JSON.stringify({ mode: 'edit', calendarId: 'cal-1@group.calendar.google.com' }) }],
       },
       context: { teamId: 'W40' },
@@ -973,6 +968,23 @@ describe('slack-setup-ui', () => {
     const pushedView = fakeClient.views.push.mock.calls[0].arguments[0].view;
     assert.strictEqual(pushedView.title.text, 'カレンダーを編集');
     assert(pushedView.private_metadata.includes('"parentViewId":"V_MGR_1"'));
+
+    // 2-b. App Home（type: 'home'）の古いキャッシュ等から押された場合は views.push ではなく views.open を使う
+    await openEditHandler({
+      ack: mock.fn(async () => {}),
+      body: {
+        trigger_id: 'TRIG_HOME_OLD',
+        team: { id: 'W40' },
+        view: { id: 'V_HOME_1', type: 'home' },
+        actions: [{ value: JSON.stringify({ mode: 'add' }) }],
+      },
+      context: { teamId: 'W40' },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+    assert.strictEqual(fakeClient.views.push.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 2);
+    assert(fakeClient.views.open.mock.calls[1].arguments[0].view.private_metadata.includes('"parentViewId":null'));
 
     // 3. 2 階層目で保存すると 1 階層目一覧モーダル（V_MGR_1）とホームタブの両方が最新化される
     const submitHandler = app.handlers.views.get(VIEW_SHARED_CALENDAR_MODAL);

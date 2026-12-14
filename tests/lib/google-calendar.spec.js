@@ -812,7 +812,9 @@ describe('google-calendar', () => {
         upsert: mock.fn(async (params) => ({ id: 10, ...params.create })),
         findMany: mock.fn(async ({ where }) => {
           if (where.appName === 'calendar-reminder-bot') {
-            return [{ googleCalendarId: 'rem-only@group.calendar.google.com', label: 'リマインド専用', isDefault: false }];
+            return [
+              { googleCalendarId: 'rem-only@group.calendar.google.com', label: 'リマインド専用', isDefault: false },
+            ];
           }
           return [{ googleCalendarId: 'reg-only@group.calendar.google.com', label: '予定追加専用', isDefault: true }];
         }),
