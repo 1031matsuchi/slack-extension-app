@@ -567,7 +567,8 @@ function extractEventsWithGemini(inputData, apiKey) {
     '- ファイル内の全シート・全月（4月〜翌年3月）・全行および全列を確認し、先頭の数件や10件程度で打ち切ったり要約・省略したりせず、具体的な日付が付いているすべての行事を1件ずつ漏らさず抽出すること。',
     '- 【重要】表の一番下の欄（各月の最終日・31日行より下にある、具体的な日付セルと紐づいていない「・〇〇」のような箇条書きメモ・月内補足・欄外備考行）はカレンダー登録対象外のため絶対に抽出しないこと。',
     '- 日付列に年が明記されている場合（例: "2028-04-01"）はその年をそのまま使用し、年が省略されている場合（例: "4/8"）のみ原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
-    '- 複数日にわたる長期の予定（例: "(～7/21)"、夏休み・冬休み・春休み・定期考査・実習・研修など）は、開始日（startDate）から終了日（endDate）までの期間として正確に抽出すること。',
+    '- 複数日にわたる長期の予定（例: "(～7/21)"、夏休み・冬休み・春休み・定期考査・実習・研修など）は、開始日（startDate）から終了日（endDate）までの期間として正確に抽出すること。2か月以上にわたり終了月が開始月より小さい場合（例: 11月〜翌年1月、12月〜翌年1月）も、年をまたいで翌年の endDate として抽出すること。',
+    '- 「休館」や「前期試験」など、連続する複数日に同じ行事名が並んでいる場合は、1日ずつの別予定ではなく連続した1つの期間予定（startDate〜endDate）としてまとめて抽出すること。',
     '- 【重要】「情報技術者 科目A免除(1/2)」のように括弧内に「～」「〜」「-」などの期間記号が付いていない「(数字/数字)」表記は、日付（1月2日など）ではなく「回数（例: 全2回中の1回目）」として扱い、title にそのまま残してその行の日付だけの単日予定（startDate = endDate）として抽出すること。「(～5/26)」のように「～」「〜」等が付いている場合だけを終了日（期間）として扱うこと。',
     '- 1つのセル内に改行や「・」区切りで複数行事が書かれている場合は個別の予定に分け、タイトルが空のセルや見出し行（「年間行事予定」「月」「行事」など）は除外すること。',
     '- 必ず以下の JSON 配列形式のみを出力すること。',
@@ -691,8 +692,10 @@ function extractEventsWithGemini(inputData, apiKey) {
   }
 
   // AI がプロンプトの除外指示をすり抜けて表最下部の「・〇〇」メモ欄を拾った場合に備え、後処理でも安全に除外する
-  // また、「(1/2)」など「～」の付かない回数表記を AI が終了日（1月2日等）と誤認した場合も単日予定へ補正する
-  const filteredEvents = normalizeCountNotationEvents(filterExcludedBottomMemoEvents(rawList));
+  // また、「(1/2)」など「～」の付かない回数表記を単日予定へ補正し、連続する同名の予定（休館等）は1つの期間予定に連結する
+  const filteredEvents = mergeConsecutiveSameEvents(
+    normalizeCountNotationEvents(filterExcludedBottomMemoEvents(rawList))
+  );
 
   return {
     csvText:
@@ -701,6 +704,103 @@ function extractEventsWithGemini(inputData, apiKey) {
         : buildCsvFromEvents(filteredEvents),
     events: filteredEvents
   };
+}
+
+/**
+ * 連続する日付に同じタイトルの予定（例: 8/13・8/14・8/15 の「休館」）が入っている場合に、
+ * 1日ずつの予定ではなく連続した 1 つの期間予定（8/13〜8/15）に連結する
+ * ※ 同日重複（例: 同じ日に同じ予定が2件）は重複検知を残すため連結しません
+ *
+ * @param {Array<Object>} events - 予定配列
+ * @returns {Array<Object>} 連続予定を連結した予定配列
+ */
+function mergeConsecutiveSameEvents(events) {
+  const groupsByTitle = {};
+  const titleKeys = [];
+  const passthrough = [];
+
+  for (let i = 0; i < (events || []).length; i++) {
+    const ev = events[i];
+    const normTitle = ev && typeof ev.title === 'string' ? normalizeEventTitle(ev.title) : '';
+    const startObj = ev ? parseYmdDate(ev.startDate) : null;
+    if (!normTitle || !startObj) {
+      passthrough.push(ev);
+      continue;
+    }
+
+    const parsedEnd = ev.endDate ? parseYmdDate(ev.endDate) : null;
+    const endObj = parsedEnd && parsedEnd.getTime() >= startObj.getTime() ? parsedEnd : startObj;
+
+    if (!groupsByTitle[normTitle]) {
+      groupsByTitle[normTitle] = [];
+      titleKeys.push(normTitle);
+    }
+    groupsByTitle[normTitle].push({
+      raw: ev,
+      startObj: startObj,
+      endObj: endObj,
+      firstIndex: i
+    });
+  }
+
+  const mergedEntries = [];
+  for (let g = 0; g < titleKeys.length; g++) {
+    const group = groupsByTitle[titleKeys[g]];
+    group.sort(function (a, b) {
+      const diff = a.startObj.getTime() - b.startObj.getTime();
+      return diff !== 0 ? diff : a.firstIndex - b.firstIndex;
+    });
+
+    let current = group[0];
+    for (let k = 1; k < group.length; k++) {
+      const nextItem = group[k];
+      const nextDayTime = new Date(
+        current.endObj.getFullYear(),
+        current.endObj.getMonth(),
+        current.endObj.getDate() + 1
+      ).getTime();
+      const nextStartTime = nextItem.startObj.getTime();
+      const nextEndTime = nextItem.endObj.getTime();
+      const currentStartTime = current.startObj.getTime();
+      const currentEndTime = current.endObj.getTime();
+
+      // 翌日につながる（または前日より後から開始して期間が伸びる）場合のみ連続予定とみなす
+      const isConsecutive =
+        nextStartTime === nextDayTime ||
+        (nextStartTime > currentStartTime && nextStartTime <= nextDayTime && nextEndTime > currentEndTime);
+
+      const descA = String(current.raw.description || '').trim();
+      const descB = String(nextItem.raw.description || '').trim();
+      const isDescCompatible = !descA || !descB || descA === descB;
+      const isAllDaySame = (current.raw.isAllDay !== false) === (nextItem.raw.isAllDay !== false);
+
+      if (isConsecutive && isDescCompatible && isAllDaySame) {
+        if (nextEndTime > currentEndTime) {
+          current.endObj = nextItem.endObj;
+        }
+        current.raw = Object.assign({}, current.raw, {
+          startDate: formatYmd(current.startObj),
+          endDate: formatYmd(current.endObj),
+          description: descA || descB
+        });
+      } else {
+        mergedEntries.push(current);
+        current = nextItem;
+      }
+    }
+    mergedEntries.push(current);
+  }
+
+  // 元の登場順を保ったまま返し、不正日付等の未処理要素も最後に残す
+  mergedEntries.sort(function (a, b) {
+    return a.firstIndex - b.firstIndex;
+  });
+
+  return mergedEntries
+    .map(function (entry) {
+      return entry.raw;
+    })
+    .concat(passthrough);
 }
 
 /**

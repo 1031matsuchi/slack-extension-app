@@ -9,83 +9,100 @@
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 
-<body class="bg-slate-50 text-slate-800 p-4 md:p-8 min-h-screen">
-  <div class="max-w-5xl mx-auto bg-white rounded-xl shadow-md p-6 border border-slate-200">
+<body class="bg-[#F3F3F3] text-[#191A23] p-4 md:p-10 min-h-screen">
+  <div class="max-w-4xl mx-auto bg-white rounded-3xl border border-[#191A23] p-6 md:p-8">
 
     <!-- ヘッダー -->
-    <header class="mb-6 border-b pb-4">
-      <h1 class="text-2xl font-bold text-slate-900">行事予定カレンダー自動登録</h1>
-      <p class="text-sm text-slate-500 mt-1">行事予定ファイル（Excel / CSV / PDF / 画像）を解析し、確認・編集後に登録先カレンダーを選んで一括登録します。</p>
+    <header class="mb-6 pb-4 border-b border-neutral-200">
+      <h1 class="text-xl md:text-2xl font-bold tracking-tight">
+        <span class="inline-block bg-[#2E7D32] text-white px-3 py-1 rounded-lg">行事予定カレンダー自動登録</span>
+      </h1>
+      <p class="text-sm text-neutral-600 mt-2">Excel / CSV / PDF / 画像から予定を読み込み、カレンダーへ一括登録します。</p>
     </header>
 
     <!-- ファイルアップロード -->
     <section class="mb-6">
-      <div class="flex flex-col sm:flex-row items-center gap-3">
+      <div class="bg-[#F3F3F3] rounded-2xl p-3 flex flex-col sm:flex-row items-center gap-3 border border-neutral-200">
         <input type="file" id="fileInput" accept=".xlsx,.xls,.ods,.csv,.tsv,.txt,.pdf,image/*"
-          class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 border border-slate-300 rounded-lg p-1 cursor-pointer">
+          class="block w-full text-sm text-neutral-600 bg-white file:mr-3 file:py-1.5 file:px-3.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#191A23] file:text-white border border-neutral-300 rounded-xl p-1.5 cursor-pointer">
         <button id="analyzeBtn" onclick="analyzeFile()"
-          class="w-full sm:w-auto px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg shrink-0">
+          class="w-full sm:w-auto px-6 py-2.5 bg-[#191A23] hover:bg-neutral-800 disabled:opacity-40 text-white text-sm font-medium rounded-xl shrink-0">
           読み込みを実行
         </button>
       </div>
     </section>
 
-    <!-- メッセージ・重複一覧表示 -->
-    <div id="statusBanner" class="hidden mb-6 p-4 rounded-lg border text-sm">
-      <div id="statusMessage" class="font-semibold"></div>
+    <!-- メッセージ表示 -->
+    <div id="statusBanner" class="hidden mb-6 p-4 rounded-2xl border text-sm">
+      <div id="statusMessage" class="font-medium"></div>
       <ul id="statusDetailList" class="hidden mt-2 list-disc list-inside space-y-1 text-xs"></ul>
     </div>
 
     <!-- ローディング -->
-    <div id="loading" class="hidden my-8 text-center py-8 bg-slate-50 rounded-lg border border-dashed border-slate-300">
-      <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-indigo-600 border-t-transparent mb-2">
+    <div id="loading" class="hidden my-8 text-center py-8 bg-[#F3F3F3] rounded-2xl border border-neutral-200">
+      <div class="inline-block animate-spin rounded-full h-7 w-7 border-4 border-[#191A23] border-t-transparent mb-2">
       </div>
-      <p id="loadingText" class="text-sm font-medium text-slate-600">処理中...</p>
+      <p id="loadingText" class="text-sm font-medium text-[#191A23]">処理中...</p>
     </div>
 
     <!-- 結果テーブル（長期・重複・要確認のみ表示） -->
     <section id="resultSection" class="hidden">
       <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="text-lg font-semibold text-slate-800">予定の確認</h2>
+          <h2 class="text-base font-bold text-[#191A23]">予定の確認</h2>
           <span id="reviewSummaryBadge"
-            class="text-xs text-slate-700 bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200"></span>
+            class="text-xs font-medium text-[#191A23] bg-[#F3F3F3] px-3 py-1 rounded-full"></span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button id="toggleNormalBtn" type="button" onclick="toggleNormalEvents()"
-            class="hidden px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold">
+            class="hidden px-3 py-1.5 border border-[#191A23] bg-white hover:bg-[#F3F3F3] text-[#191A23] rounded-xl text-xs font-semibold">
             通常予定も表示 (0件)
           </button>
           <button id="deleteSelectedBtn" onclick="deleteSelectedRows()" disabled
-            class="hidden px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold">
-            チェックした予定を削除 (<span id="selectedCount">0</span>)
+            class="hidden px-3 py-1.5 bg-[#191A23] hover:bg-rose-600 disabled:opacity-30 text-white rounded-xl text-xs font-semibold">
+            削除 (<span id="selectedCount">0</span>)
           </button>
         </div>
       </div>
 
+      <!-- 予定検索欄（通常予定も含めた全件から探してすぐ削除・編集できるようにする） -->
+      <div id="searchBarContainer" class="mb-3 flex items-center gap-2">
+        <input type="text" id="eventSearchInput" oninput="renderTable()" placeholder="予定名・日付・備考で検索（例: 夏休み、休館）"
+          class="w-full px-3.5 py-2 border border-neutral-300 focus:border-[#191A23] rounded-xl text-sm bg-white">
+        <button id="clearSearchBtn" type="button" onclick="clearSearch()"
+          class="hidden px-3 py-2 border border-[#191A23] bg-white hover:bg-[#F3F3F3] text-[#191A23] rounded-xl text-xs font-semibold shrink-0">
+          クリア
+        </button>
+      </div>
+
       <!-- 行の色分け凡例（文字バッジの代わりに左枠と背景色で状態を判別する） -->
-      <div id="colorLegend" class="flex flex-wrap items-center gap-4 text-xs text-slate-600 mb-3">
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-sky-500 inline-block"></span>長期予定</span>
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-amber-400 inline-block"></span>重複</span>
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-rose-500 inline-block"></span>要確認（日付等エラー）</span>
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm bg-emerald-500 inline-block"></span>通常予定</span>
+      <div id="colorLegend" class="flex flex-wrap items-center gap-4 text-xs text-neutral-600 mb-3">
+        <span class="inline-flex items-center gap-1.5"><span
+            class="w-3 h-3 rounded-sm bg-[#2E7D32] inline-block"></span>長期予定</span>
+        <span class="inline-flex items-center gap-1.5"><span
+            class="w-3 h-3 rounded-sm bg-amber-400 inline-block"></span>重複</span>
+        <span class="inline-flex items-center gap-1.5"><span
+            class="w-3 h-3 rounded-sm bg-rose-500 inline-block"></span>要確認</span>
+        <span class="inline-flex items-center gap-1.5"><span
+            class="w-3 h-3 rounded-sm bg-[#191A23] inline-block"></span>通常予定</span>
       </div>
 
       <div id="noReviewNotice"
-        class="hidden mb-4 p-4 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-sm"></div>
+        class="hidden mb-4 p-4 rounded-2xl border border-[#2E7D32] bg-[#2E7D32]/10 text-[#191A23] text-sm"></div>
 
-      <div id="eventTableContainer" class="overflow-x-auto border border-slate-200 rounded-lg mb-4">
-        <table class="w-full text-sm text-left text-slate-600">
-          <thead class="text-xs text-slate-700 bg-slate-100 border-b">
+      <div id="eventTableContainer" class="overflow-x-auto border border-neutral-200 rounded-2xl mb-5">
+        <table class="w-full text-sm text-left text-[#191A23]">
+          <thead class="text-xs font-semibold text-[#191A23] bg-[#F3F3F3] border-b border-neutral-200">
             <tr>
               <th class="px-3 py-2.5 text-center w-10">
-                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)"
-                  title="全選択 / 全解除">
+                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)" title="全選択 / 全解除"
+                  class="accent-[#191A23]">
               </th>
               <th class="px-3 py-2.5">行事名</th>
               <th class="px-3 py-2.5">開始日</th>
               <th class="px-3 py-2.5">終了日</th>
               <th class="px-3 py-2.5">備考</th>
+              <th class="px-2 py-2.5 w-12"></th>
             </tr>
           </thead>
           <tbody id="eventTableBody"></tbody>
@@ -94,7 +111,7 @@
 
       <div class="flex justify-end">
         <button onclick="openConfirmModal()"
-          class="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg text-sm">
+          class="px-6 py-2.5 bg-[#2E7D32] hover:bg-[#256628] text-white border border-[#2E7D32] font-semibold rounded-xl text-sm">
           Googleカレンダーへ一括登録
         </button>
       </div>
@@ -102,45 +119,68 @@
   </div>
 
   <!-- 登録直前モーダル（カレンダー選択 ＆ 重複最終確認） -->
-  <div id="confirmModal" class="hidden fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-    <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
-      <h3 class="text-lg font-bold text-slate-900 mb-3">登録先カレンダーの選択と確認</h3>
+  <div id="confirmModal" class="hidden fixed inset-0 bg-[#191A23]/50 flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-3xl border border-[#191A23] max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      <h3 class="text-lg font-bold text-[#191A23] mb-4">登録先カレンダーの選択</h3>
 
       <!-- カレンダー選択 -->
       <div class="mb-4">
-        <div class="flex justify-between items-center mb-1">
-          <label for="calendarSelect" class="block text-sm font-semibold text-slate-700">登録先 Google カレンダー</label>
-          <button type="button" onclick="loadCalendars()" class="text-xs text-indigo-600 hover:underline">
+        <div class="flex justify-between items-center mb-1.5">
+          <label for="calendarSelect" class="block text-sm font-semibold text-[#191A23]">登録先 Google カレンダー</label>
+          <button type="button" onclick="loadCalendars()" class="text-xs font-medium text-[#191A23] underline">
             一覧を再読込
           </button>
         </div>
         <select id="calendarSelect" onchange="handleCalendarChange()"
-          class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white">
+          class="w-full px-3 py-2 border border-neutral-300 focus:border-[#191A23] rounded-xl text-sm bg-white">
           <option value="__manual__">（カレンダー ID を直接入力する）</option>
         </select>
         <input type="text" id="calendarIdInput" value="primary" onchange="runModalDuplicateCheck()"
-          placeholder="primary または共有カレンダー ID" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm mt-2">
+          placeholder="primary または共有カレンダー ID"
+          class="w-full px-3 py-2 border border-neutral-300 focus:border-[#191A23] rounded-xl text-sm mt-2">
       </div>
 
       <!-- 選択カレンダーとの重複チェック結果表示 -->
-      <div id="modalCheckBox" class="mb-4 p-3 rounded-lg border text-xs bg-slate-50 border-slate-200 text-slate-700">
-        <div id="modalMessage" class="font-semibold whitespace-pre-line"></div>
+      <div id="modalCheckBox"
+        class="mb-4 p-3 rounded-2xl border text-xs bg-[#F3F3F3] border-neutral-200 text-[#191A23]">
+        <div id="modalMessage" class="font-medium whitespace-pre-line"></div>
         <ul id="modalDuplicateList" class="hidden mt-2 list-disc list-inside space-y-1 max-h-36 overflow-y-auto"></ul>
       </div>
 
-      <label class="flex items-center gap-2 text-sm text-slate-700 mb-6 cursor-pointer">
-        <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded border-slate-300">
+      <label class="flex items-center gap-2 text-sm text-[#191A23] mb-6 cursor-pointer">
+        <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded accent-[#191A23]">
         <span>重複する予定はスキップして登録する（推奨）</span>
       </label>
 
       <div class="flex justify-end gap-3">
         <button onclick="closeConfirmModal()"
-          class="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 text-sm">
+          class="px-4 py-2.5 border border-[#191A23] bg-white hover:bg-[#F3F3F3] rounded-xl text-[#191A23] text-sm font-medium">
           戻る
         </button>
         <button id="modalRegisterBtn" onclick="executeRegister()"
-          class="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium rounded-lg text-sm">
+          class="px-5 py-2.5 bg-[#191A23] hover:bg-neutral-800 disabled:opacity-40 text-white font-medium rounded-xl text-sm">
           登録を実行する
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 削除確認モーダル（1件削除・一括削除の両方で確認を行う） -->
+  <div id="deleteConfirmModal" class="hidden fixed inset-0 bg-[#191A23]/50 flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-3xl border border-[#191A23] max-w-md w-full p-6">
+      <h3 class="text-lg font-bold text-[#191A23] mb-2">予定の削除確認</h3>
+      <p id="deleteConfirmMessage" class="text-sm text-neutral-700 mb-3"></p>
+      <ul id="deleteConfirmList"
+        class="hidden mb-5 p-3 rounded-2xl bg-[#F3F3F3] border border-neutral-200 text-xs text-[#191A23] list-disc list-inside space-y-1 max-h-40 overflow-y-auto">
+      </ul>
+      <div class="flex justify-end gap-3">
+        <button type="button" onclick="closeDeleteConfirmModal()"
+          class="px-4 py-2 border border-[#191A23] bg-white hover:bg-[#F3F3F3] rounded-xl text-[#191A23] text-sm font-medium">
+          キャンセル
+        </button>
+        <button type="button" onclick="executeConfirmedDelete()"
+          class="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-medium rounded-xl text-sm">
+          削除する
         </button>
       </div>
     </div>
@@ -171,12 +211,12 @@
       webp: 'image/webp'
     };
 
-    // 上部バナーやモーダル内ボックスで共通利用する Tailwind CSS の配色クラス
+    // 上部バナーやモーダル内ボックスで共通利用する Tailwind CSS の配色クラス（白・黒・緑基調）
     const STATUS_STYLES = {
-      info: 'bg-slate-50 border-slate-200 text-slate-700',
-      warn: 'bg-amber-50 border-amber-200 text-amber-800',
-      error: 'bg-rose-50 border-rose-200 text-rose-700',
-      success: 'bg-emerald-50 border-emerald-200 text-emerald-700'
+      info: 'bg-[#F3F3F3] border-neutral-300 text-[#191A23]',
+      warn: 'bg-[#F3F3F3] border-[#191A23] text-[#191A23]',
+      error: 'bg-rose-50 border-rose-400 text-rose-800',
+      success: 'bg-[#2E7D32]/10 border-[#2E7D32] text-[#191A23]'
     };
 
     // 画面全体で保持する予定データの配列
@@ -189,6 +229,9 @@
     // 通常予定（単日かつ重複・エラーなし）も確認テーブルへ表示するかどうかの切り替えフラグ
     // 初期状態は false（長期・重複・エラーだけを表示し、ボタンを押したときだけ true になる）
     let showNormalEvents = false;
+
+    // 削除確認モーダルで「削除する」を押すまで削除対象の添字を一時保持する配列
+    let pendingDeleteIndices = [];
 
     // =========================================================================
     // 1. ファイル選択 〜 AI 解析実行
@@ -236,8 +279,9 @@
         return showBanner((res && res.message) || '解析に失敗しました。', 'error');
       }
 
-      // 前回の解析状態・通常予定の表示フラグをリセットする
+      // 前回の解析状態・通常予定の表示フラグ・検索欄をリセットする
       showNormalEvents = false;
+      document.getElementById('eventSearchInput').value = '';
       eventsData = (res.extractedEvents || []).map((ev) => ({
         title: ev.title || '',
         startDate: ev.startDate || '',
@@ -282,30 +326,57 @@
       renderTable();
     }
 
-    // 確認対象の予定（通常予定表示 ON のときは全件）を HTML テーブルへ入れなおす関数
+    // 検索欄の入力を空にして元の表示（要確認のみ等）へ戻す関数
+    function clearSearch() {
+      document.getElementById('eventSearchInput').value = '';
+      renderTable();
+    }
+
+    // 検索欄に入力された文字（小文字・前後空白除去）を取り出す関数
+    function getSearchQuery() {
+      const input = document.getElementById('eventSearchInput');
+      return input ? input.value.trim().toLowerCase() : '';
+    }
+
+    // 確認対象の予定（検索中や通常予定表示 ON のときは対象行）を HTML テーブルへ入れなおす関数
     function renderTable() {
       const tbody = document.getElementById('eventTableBody');
       // いったんテーブルの中身を空にしてから入れなおす
       tbody.innerHTML = '';
 
+      const rawSearchQuery = document.getElementById('eventSearchInput')
+        ? document.getElementById('eventSearchInput').value.trim()
+        : '';
+      const searchQuery = rawSearchQuery.toLowerCase();
+      document.getElementById('clearSearchBtn').classList.toggle('hidden', !searchQuery);
+
+      // 非表示になった行にチェック状態が残って誤削除されないよう、見えない行の selected を解除する
+      eventsData.forEach((item) => {
+        if (!isRowVisible(item, searchQuery) && item.selected) {
+          item.selected = false;
+        }
+      });
+
       // 要確認件数・通常予定件数・現在の表示対象行をそれぞれ求める
       const reviewCount = eventsData.filter((item) => needsConfirmation(item)).length;
       const normalCount = eventsData.length - reviewCount;
-      const visibleEntries = getVisibleEventEntries();
-      document.getElementById('reviewSummaryBadge').textContent = showNormalEvents
-        ? `全 ${eventsData.length} 件を表示中（要確認: ${reviewCount} 件 ／ 通常予定: ${normalCount} 件）`
-        : `確認対象: ${reviewCount} 件 ／ 通常予定（表示省略・登録対象）: ${normalCount} 件`;
+      const visibleEntries = getVisibleEventEntries(searchQuery);
+      document.getElementById('reviewSummaryBadge').textContent = searchQuery
+        ? `検索結果 ${visibleEntries.length} 件 / 全 ${eventsData.length} 件`
+        : showNormalEvents
+          ? `全 ${eventsData.length} 件（要確認 ${reviewCount} / 通常 ${normalCount}）`
+          : `要確認 ${reviewCount} 件 / 通常 ${normalCount} 件`;
 
-      // 「通常予定も表示」ボタンは通常予定が 1 件以上あるときだけ表示し、状態に応じて文言と色を切り替える
+      // 「通常予定も表示」ボタンは検索中以外かつ通常予定が 1 件以上あるときだけ表示する
       const toggleBtn = document.getElementById('toggleNormalBtn');
-      toggleBtn.classList.toggle('hidden', normalCount === 0);
+      const hideToggleBtn = Boolean(searchQuery) || normalCount === 0;
       toggleBtn.textContent = showNormalEvents ? `通常予定を隠す (${normalCount}件)` : `通常予定も表示 (${normalCount}件)`;
       toggleBtn.className = showNormalEvents
-        ? 'px-3 py-1.5 border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold'
-        : 'px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold';
-      if (normalCount === 0) toggleBtn.classList.add('hidden');
+        ? 'px-3 py-1.5 border border-[#191A23] bg-[#191A23] hover:bg-neutral-800 text-white rounded-xl text-xs font-semibold'
+        : 'px-3 py-1.5 border border-[#191A23] bg-white hover:bg-[#F3F3F3] text-[#191A23] rounded-xl text-xs font-semibold';
+      if (hideToggleBtn) toggleBtn.classList.add('hidden');
 
-      // 表示対象が 0 件のときはテーブル・凡例・削除ボタンを隠し、緑色の確認メッセージだけを表示する
+      // 表示対象が 0 件のときはテーブル・凡例・削除ボタンを隠し、状況に応じた案内を出す
       const hasVisible = visibleEntries.length > 0;
       document.getElementById('eventTableContainer').classList.toggle('hidden', !hasVisible);
       document.getElementById('colorLegend').classList.toggle('hidden', !hasVisible);
@@ -313,7 +384,13 @@
       const noReviewEl = document.getElementById('noReviewNotice');
       noReviewEl.classList.toggle('hidden', hasVisible);
       if (!hasVisible) {
-        noReviewEl.textContent = `要確認・長期・重複の予定はありません。抽出された全 ${eventsData.length} 件をそのまま「Googleカレンダーへ一括登録」できます。`;
+        if (searchQuery) {
+          noReviewEl.textContent = `「${rawSearchQuery}」に一致する予定はありません。`;
+        } else if (eventsData.length === 0) {
+          noReviewEl.textContent = '登録対象の予定はありません（すべて削除されました）。';
+        } else {
+          noReviewEl.textContent = `要確認・長期・重複の予定はありません。抽出された全 ${eventsData.length} 件をそのまま「Googleカレンダーへ一括登録」できます。`;
+        }
       }
 
       // 表示対象の行だけを 1 行ずつ <tr> 要素として生成し、テーブルへ追加する
@@ -322,14 +399,14 @@
         const days = getEventDurationDays(item);
         const isLongTerm = isLongTermEvent(item);
 
-        // 文字ラベルの代わりに左枠と背景色で状態を区別する（赤: 要確認 / 黄: 重複 / 青: 長期 / 緑: 通常）
+        // 文字ラベルの代わりに左枠と背景色で状態を区別する（緑: 長期 / 黄: 重複 / 赤: 要確認 / 黒: 通常）
         const rowStyle = dateError
-          ? 'bg-rose-50/70 border-l-4 border-rose-500'
+          ? 'bg-rose-50/80 border-l-4 border-rose-500'
           : item.isDuplicate
             ? 'bg-amber-50/80 border-l-4 border-amber-400'
             : isLongTerm
-              ? 'bg-sky-50/70 border-l-4 border-sky-500'
-              : 'bg-emerald-50/50 border-l-4 border-emerald-500';
+              ? 'bg-[#2E7D32]/25 border-l-4 border-[#2E7D32]'
+              : 'bg-[#F3F3F3] border-l-4 border-[#191A23]';
         const hint = dateError
           ? '日付・行事名を確認してください'
           : item.isDuplicate
@@ -346,18 +423,24 @@
         // 入力値（value=...）には必ず escapeHtml() を使って XSS（文字化け・HTML崩れ）を防ぐ
         // onchange で元の eventsData[index] を直接更新できるように元の添字 index を埋め込んでいる
         const tr = document.createElement('tr');
-        tr.className = `border-b ${rowStyle}`;
+        tr.className = `border-b border-neutral-200 ${rowStyle}`;
         tr.title = rowTitle;
         tr.innerHTML = `
           <td class="px-3 py-2 text-center">
-            <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleRowSelect(${index}, this.checked)">
+            <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleRowSelect(${index}, this.checked)" class="accent-[#191A23]">
           </td>
-          <td class="px-2 py-2"><input type="text" value="${escapeHtml(item.title)}" onchange="updateData(${index}, 'title', this.value)" class="w-full border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
-          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.startDate)}" onchange="updateData(${index}, 'startDate', this.value)" class="border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
-          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="border border-slate-300 rounded px-2 py-1 bg-white/80"></td>
+          <td class="px-2 py-2"><input type="text" value="${escapeHtml(item.title)}" onchange="updateData(${index}, 'title', this.value)" class="w-full border border-transparent hover:border-neutral-300 focus:border-[#191A23] bg-transparent focus:bg-white rounded-lg px-2 py-1"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.startDate)}" onchange="updateData(${index}, 'startDate', this.value)" class="border border-transparent hover:border-neutral-300 focus:border-[#191A23] bg-transparent focus:bg-white rounded-lg px-2 py-1"></td>
+          <td class="px-2 py-2"><input type="date" value="${escapeHtml(item.endDate)}" onchange="updateData(${index}, 'endDate', this.value)" class="border border-transparent hover:border-neutral-300 focus:border-[#191A23] bg-transparent focus:bg-white rounded-lg px-2 py-1"></td>
           <td class="px-2 py-2">
-            <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考" class="w-full border border-slate-300 rounded px-2 py-1 text-xs bg-white/80">
-            ${hint ? `<div class="text-xs text-slate-700 mt-1">${escapeHtml(hint)}</div>` : ''}
+            <input type="text" value="${escapeHtml(item.description)}" onchange="updateData(${index}, 'description', this.value)" placeholder="備考" class="w-full border border-transparent hover:border-neutral-300 focus:border-[#191A23] bg-transparent focus:bg-white rounded-lg px-2 py-1 text-xs">
+            ${hint ? `<div class="text-xs text-neutral-700 mt-1 px-2">${escapeHtml(hint)}</div>` : ''}
+          </td>
+          <td class="px-2 py-2 text-center">
+            <button type="button" onclick="deleteSingleRow(${index})" title="この予定を削除"
+              class="text-xs text-neutral-400 hover:text-rose-600 px-1.5 py-1 rounded-lg">
+              削除
+            </button>
           </td>
         `;
         tbody.appendChild(tr);
@@ -396,16 +479,25 @@
       return checkDateError(item) || Boolean(item.isDuplicate) || isLongTermEvent(item);
     }
 
-    // 現在の表示モード（通常予定も表示中か、要確認のみか）で画面に出すべき行か判定する関数
-    function isRowVisible(item) {
+    // 現在の表示モード・検索キーワードに応じて画面に出すべき行か判定する関数
+    // 検索文字が入っているときは通常予定・要確認を問わず全件から一致する予定を表示する
+    function isRowVisible(item, searchQuery) {
+      const q = searchQuery !== undefined ? searchQuery : getSearchQuery();
+      if (q) {
+        const targetText = [item.title, item.startDate, item.endDate, item.description]
+          .join(' ')
+          .toLowerCase();
+        return targetText.includes(q);
+      }
       return showNormalEvents || needsConfirmation(item);
     }
 
     // eventsData の中から「画面に表示すべき予定」だけを、元の添字 index とセットで取り出す関数
-    function getVisibleEventEntries() {
+    function getVisibleEventEntries(searchQuery) {
+      const q = searchQuery !== undefined ? searchQuery : getSearchQuery();
       return eventsData
         .map((item, index) => ({ item, index }))
-        .filter(({ item }) => isRowVisible(item));
+        .filter(({ item }) => isRowVisible(item, q));
     }
 
     // 行事名が空、日付の形式が不正、または「開始日 > 終了日」になっていないかをチェックする関数
@@ -441,11 +533,59 @@
       renderTable();
     }
 
-    // 「チェックした予定を削除」ボタンが押されたとき、チェック済みの表示行を登録対象から外す関数
-    // ※ 非表示の通常予定を誤って削除しないよう isRowVisible(item) を条件に入れている
+    // 各行右端の「削除」ボタンが押されたとき、その 1 件を削除確認モーダルへ渡す関数
+    function deleteSingleRow(index) {
+      if (!eventsData[index]) return;
+      openDeleteConfirmModal([index]);
+    }
+
+    // 「削除 (N)」ボタンが押されたとき、チェック済みの表示行を削除確認モーダルへ渡す関数
+    // ※ 非表示の通常予定を誤って削除しないよう getVisibleEventEntries() から対象を集める
     function deleteSelectedRows() {
-      if (!eventsData.some((item) => isRowVisible(item) && item.selected)) return;
-      eventsData = eventsData.filter((item) => !(isRowVisible(item) && item.selected));
+      const selectedIndices = getVisibleEventEntries()
+        .filter(({ item }) => item.selected)
+        .map(({ index }) => index);
+      if (selectedIndices.length === 0) return;
+      openDeleteConfirmModal(selectedIndices);
+    }
+
+    // 削除確認モーダルを開き、削除対象の件数と予定名プレビューを表示する関数
+    function openDeleteConfirmModal(indices) {
+      pendingDeleteIndices = indices.slice();
+      const message =
+        pendingDeleteIndices.length === 1
+          ? '以下の予定を登録対象から削除しますか？'
+          : `選択した ${pendingDeleteIndices.length} 件の予定を登録対象から削除しますか？`;
+      document.getElementById('deleteConfirmMessage').textContent = message;
+
+      // 多すぎて画面が縦長にならないよう先頭 5 件を表示し、残りは件数でまとめる
+      const previewLines = pendingDeleteIndices.slice(0, 5).map((idx) => {
+        const ev = eventsData[idx];
+        const dateLabel = ev.startDate === ev.endDate ? ev.startDate : `${ev.startDate}〜${ev.endDate}`;
+        return `[${dateLabel}] ${ev.title || '(無題)'}`;
+      });
+      if (pendingDeleteIndices.length > 5) {
+        previewLines.push(`ほか ${pendingDeleteIndices.length - 5} 件`);
+      }
+
+      renderDetailList(document.getElementById('deleteConfirmList'), previewLines);
+      document.getElementById('deleteConfirmModal').classList.remove('hidden');
+    }
+
+    // 削除確認モーダルを閉じ、削除待ちリストをクリアする関数
+    function closeDeleteConfirmModal() {
+      pendingDeleteIndices = [];
+      document.getElementById('deleteConfirmModal').classList.add('hidden');
+    }
+
+    // 削除確認モーダルで「削除する」が押されたとき、保持していた添字の予定を実際に除外する関数
+    function executeConfirmedDelete() {
+      if (pendingDeleteIndices.length === 0) {
+        return closeDeleteConfirmModal();
+      }
+      const deleteSet = new Set(pendingDeleteIndices);
+      eventsData = eventsData.filter((_, idx) => !deleteSet.has(idx));
+      closeDeleteConfirmModal();
       renderTable();
     }
 
@@ -667,10 +807,13 @@
       return details;
     }
 
-    // 登録完了後にテーブル・入力ファイル・内部データ（eventsData）を空にして初期画面へ戻す関数
+
+    // 登録完了後にテーブル・入力ファイル・検索欄・内部データ（eventsData）を空にして初期画面へ戻す関数
     function resetToInitialScreen() {
+      closeDeleteConfirmModal();
       showNormalEvents = false;
       eventsData = [];
+      document.getElementById('eventSearchInput').value = '';
       document.getElementById('eventTableBody').innerHTML = '';
       document.getElementById('resultSection').classList.add('hidden');
       document.getElementById('fileInput').value = '';
@@ -689,7 +832,7 @@
       const box = document.getElementById('modalCheckBox');
       const msgEl = document.getElementById('modalMessage');
       const listEl = document.getElementById('modalDuplicateList');
-      box.className = `mb-4 p-3 rounded-lg border text-xs ${STATUS_STYLES[type] || STATUS_STYLES.info}`;
+      box.className = `mb-4 p-3 rounded-2xl border text-xs ${STATUS_STYLES[type] || STATUS_STYLES.info}`;
       msgEl.textContent = message;
       renderDetailList(listEl, details);
       document.getElementById('modalRegisterBtn').disabled = Boolean(disableSubmit);
@@ -703,13 +846,13 @@
 
       // メッセージが空文字のときはバナー自体に hidden クラスを付けて画面から隠す
       if (!message) {
-        el.className = 'hidden mb-6 p-4 rounded-lg border text-sm';
+        el.className = 'hidden mb-6 p-4 rounded-2xl border text-sm';
         msgEl.textContent = '';
         renderDetailList(listEl, []);
         return;
       }
 
-      el.className = `mb-6 p-4 rounded-lg border text-sm ${STATUS_STYLES[type] || STATUS_STYLES.success}`;
+      el.className = `mb-6 p-4 rounded-2xl border text-sm ${STATUS_STYLES[type] || STATUS_STYLES.success}`;
       msgEl.textContent = message;
       renderDetailList(listEl, details);
     }
