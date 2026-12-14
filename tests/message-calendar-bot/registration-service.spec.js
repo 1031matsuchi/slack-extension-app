@@ -591,17 +591,26 @@ describe('message-calendar-bot registration service', () => {
     });
 
     assert.strictEqual(result.outcome, 'requested');
-    // スレッドで登録者をメンションし、入力したメッセージも一緒に伝える
+    // 全体チャット（スレッド）ではなく登録者本人の DM へ削除ボタン付きで送信する
     const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
-    assert.strictEqual(posted.thread_ts, '1700000000.000100');
+    assert.strictEqual(posted.channel, 'U_REACTOR');
+    assert.strictEqual(posted.thread_ts, undefined);
+    assert.strictEqual(posted.unfurl_links, false);
+    assert.strictEqual(posted.unfurl_media, false);
     assert.match(posted.text, /U_STRANGER/);
-    assert.match(posted.text, /U_REACTOR/);
+    assert.match(posted.text, /<#C123>/);
     assert.match(posted.text, /日程が変更になったので削除をお願いします/);
-    // 依頼者本人にはこっそり（ephemeral）完了を知らせる
+    const deleteButton = posted.blocks[1].elements[0];
+    assert.strictEqual(deleteButton.action_id, ACTION_DELETE_EVENT);
+    const deletePayload = parseActionValue(deleteButton.value);
+    assert.strictEqual(deletePayload.kind, 'delete-event');
+    assert.strictEqual(deletePayload.googleEventId, 'evt_1');
+    // 依頼者本人にはこっそり（ephemeral）DM 通知完了を知らせる
     assert.strictEqual(fakeClient.chat.postEphemeral.mock.calls[0].arguments[0].user, 'U_STRANGER');
+    assert.match(fakeClient.chat.postEphemeral.mock.calls[0].arguments[0].text, /DM に通知しました/);
   });
 
-  it('should notify the registrant without a message line when the message is empty', async () => {
+  it('should notify the registrant DM without a message line when the message is empty', async () => {
     const payload = {
       kind: 'request-delete',
       registrationId: 1,
@@ -631,7 +640,42 @@ describe('message-calendar-bot registration service', () => {
 
     assert.strictEqual(result.outcome, 'requested');
     const posted = fakeClient.chat.postMessage.mock.calls[0].arguments[0];
+    assert.strictEqual(posted.channel, 'U_REACTOR');
+    assert.strictEqual(posted.thread_ts, undefined);
     assert(!posted.text.includes('メッセージ:'));
+  });
+
+  it('should log error and notify requester ephemerally when sending delete-request DM fails', async () => {
+    fakeClient.chat.postMessage = mock.fn(async () => {
+      throw new Error('cant_dm_bot');
+    });
+    const payload = {
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    };
+
+    const result = await handleDeleteRequestSubmit({
+      ack: mock.fn(async () => ({})),
+      body: { user: { id: 'U_STRANGER' } },
+      view: {
+        private_metadata: JSON.stringify(payload),
+        state: { values: {} },
+      },
+      client: fakeClient,
+      logger: fakeLogger,
+    });
+
+    assert.strictEqual(result.outcome, 'dm-error');
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 1);
+    assert.strictEqual(fakeClient.chat.postEphemeral.mock.calls[0].arguments[0].user, 'U_STRANGER');
+    assert.match(fakeClient.chat.postEphemeral.mock.calls[0].arguments[0].text, /DM 送信に失敗しました/);
   });
 
   it('should DM the requester when the delete-request modal payload is invalid', async () => {
