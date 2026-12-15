@@ -16,13 +16,24 @@
 
 ---
 
-## 2. 全チーム共通の 1 週間ロードマップ
+## 2. 全チーム共通の 1 週間ロードマップと現在地
 
 | 期間 | 共通マイルストーン | 狙い |
 | :--- | :--- | :--- |
 | **Day 1（キックオフ）** | 環境構築完了 ＋ 各班の未確定事項（TBD）を合意し要件定義書へ反映 | 「何を作るか」のズレを初日に解消する |
 | **Day 1〜4（前半）** | **完全モック（`MOCK_GEMINI=true` / 固定ダミーデータ）で一気通貫の疎通** | API 制限やプロンプト調整で詰まらず、画面〜処理〜結果表示の骨格を最速で動かす |
 | **Day 5〜7（後半）** | **開発用無料枠 API キー ＋ 完全な架空データで実連携検証** | プロンプト精度とテスト用 Google カレンダーへの登録・取得を検証する |
+
+### 現在の進捗状況（PR #11 取り込み後）
+- **Bot 班（`message-calendar-bot`）**: 複数共有カレンダー管理（`WorkspaceCalendar`）・AI 予定抽出・重複防止・類似予定確認・予定削除＆削除依頼モーダル・タイムアウト制御の実装と単体テスト（全 172 件 PASS）が完了済み。今後は新設定での結合検証・本番 OAuth 配布準備へ進みます。
+- **リーダー・リマインダー班（`calendar-reminder-bot` / 外部連携）**: 変更後の設定（共有カレンダー管理・`GOOGLE_API_TIMEOUT_MS` 等）を前提に、リマインダー本実装・外部アプリ連携・本番デプロイを進めます。
+- **GAS 班（`gas/excel-calendar-importer/`）**: 既存プラン通りモック疎通〜架空データ検証を進めます。
+
+### 最新コード取り込み後の同期手順（全メンバー共通）
+PR #11 の変更（新テーブル 2 種・タイムアウト用環境変数）をローカルへ反映するため、作業再開前に以下を実行してください：
+1. `npx prisma migrate deploy --config prisma7.config.ts`（`workspace_calendars` / `calendar_event_registrations` を適用）
+2. `npx prisma generate --config prisma7.config.ts`（Prisma Client を再生成）
+3. `.env.sample` を参照し、`.env` に `GEMINI_TIMEOUT_MS=30000`, `GEMINI_MAX_ATTEMPTS=2`, `GOOGLE_API_TIMEOUT_MS=20000` を必要に応じて追記
 
 ---
 
