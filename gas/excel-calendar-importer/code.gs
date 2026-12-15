@@ -248,19 +248,14 @@ function importCalendarEvents(payload) {
     const errors = invalidErrors.slice();
 
     // 1件の登録失敗で他の予定の登録まで止まらないよう、1件ごとに try...catch で隔離する
+    // また GAS の「短時間にサービス calendar を実行した回数が多すぎます」を防ぐため、200ms 間隔＋自動リトライを行う
     for (let i = 0; i < eventsToRegister.length; i++) {
       const item = eventsToRegister[i];
+      if (i > 0 && typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+        Utilities.sleep(200);
+      }
       try {
-        const options = item.description ? { description: item.description } : {};
-        if (item.endObj && item.endObj.getTime() > item.startObj.getTime()) {
-          // 【重要】GAS の createAllDayEvent(title, start, end) は「終了日を含まない（排他仕様）」ため、
-          // 例えば 5/1〜5/2 の2日間を登録するには終了日として 5/3（+1日）の Date を渡す必要があります
-          const endExclusive = new Date(item.endObj.getFullYear(), item.endObj.getMonth(), item.endObj.getDate() + 1);
-          calendar.createAllDayEvent(item.title, item.startObj, endExclusive, options);
-        } else {
-          // 単日の終日予定
-          calendar.createAllDayEvent(item.title, item.startObj, options);
-        }
+        createCalendarEventWithRetry(calendar, item);
 
         registeredEvents.push({
           title: item.title,
@@ -278,7 +273,7 @@ function importCalendarEvents(payload) {
     const baseSuccessMsg =
       errors.length === 0
         ? `予定の登録が完了しました（対象: ${sourceLabel} / 新規登録: ${registeredEvents.length} 件）。`
-        : '一部の予定登録に失敗しました。エラー詳細を確認してください。';
+        : `一部の予定登録に失敗しました（登録成功: ${registeredEvents.length} 件 / 失敗: ${errors.length} 件）。重複スキップが ON のまま再度「登録を実行する」を押すと未登録分だけ登録できます。`;
 
     const finalMessage =
       duplicates.length > 0 && errors.length === 0
@@ -308,6 +303,88 @@ function importCalendarEvents(payload) {
     // 予期せぬエラーを捕捉し、画面側で赤色バナーとして安全に表示できるようにする
     return buildErrorResponse('システムエラーが発生しました: ' + error.message, [error.stack || error.message]);
   }
+}
+
+/**
+ * 1件の予定を「通知（リマインド）なし」で Google カレンダーへ登録する
+ * （予定の作成後にデフォルト通知を解除する構成とし、通知解除失敗時に予定が二重作成されないよう処理を分離しています）
+ *
+ * @param {GoogleAppsScript.Calendar.Calendar} calendar - 登録先 Google カレンダー
+ * @param {Object} item - 検証済みの予定データ
+ */
+function createCalendarEventWithRetry(calendar, item) {
+  const options = item.description ? { description: item.description } : {};
+
+  // 1. 予定そのものを作成する（GAS の短時間レート制限時のみ自動待機してリトライ）
+  const createdEvent = runWithCalendarRateLimitRetry(function () {
+    if (item.endObj && item.endObj.getTime() > item.startObj.getTime()) {
+      // 【重要】GAS の createAllDayEvent(title, start, end) は「終了日を含まない（排他仕様）」ため、
+      // 例えば 5/1〜5/2 の2日間を登録するには終了日として 5/3（+1日）の Date を渡す必要があります
+      const endExclusive = new Date(item.endObj.getFullYear(), item.endObj.getMonth(), item.endObj.getDate() + 1);
+      return calendar.createAllDayEvent(item.title, item.startObj, endExclusive, options);
+    }
+    // 単日の終日予定
+    return calendar.createAllDayEvent(item.title, item.startObj, options);
+  });
+
+  // 2. カレンダー側のデフォルト通知（リマインド）が自動付与されないよう、登録直後にすべての通知を解除する
+  // 連続 API 呼び出しによるレート制限を避けるため、100ms 待機してから解除処理を実行する
+  if (createdEvent && typeof createdEvent.removeAllReminders === 'function') {
+    if (typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+      Utilities.sleep(100);
+    }
+    try {
+      runWithCalendarRateLimitRetry(function () {
+        createdEvent.removeAllReminders();
+      });
+    } catch (remErr) {
+      // 予定本体はすでに登録済みのため、エラーにして二重登録を誘発しないようログ記録に留める
+      if (typeof Logger !== 'undefined' && typeof Logger.log === 'function') {
+        Logger.log('リマインダー解除に失敗しました（予定自体は登録済み）: ' + item.title + ' / ' + remErr.message);
+      }
+    }
+  }
+}
+
+/**
+ * Google カレンダーの短時間レート制限エラー時のみ自動で待機してリトライする共通ヘルパー
+ *
+ * @param {Function} fn - 実行するカレンダー操作関数
+ * @returns {*} 関数の戻り値
+ */
+function runWithCalendarRateLimitRetry(fn) {
+  const retryDelaysMs = [1500, 3000, 5000];
+
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (isCalendarRateLimitError(err) && attempt < retryDelaysMs.length) {
+        if (typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+          Utilities.sleep(retryDelaysMs[attempt]);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Google カレンダー（CalendarApp）の短時間アクセス上限エラーかどうかを判定する
+ *
+ * @param {Error | string} err - キャッチした例外
+ * @returns {boolean} レート制限エラーであれば true
+ */
+function isCalendarRateLimitError(err) {
+  const msg = String(err && err.message ? err.message : err).toLowerCase();
+  return (
+    msg.includes('短時間に') ||
+    msg.includes('too many times') ||
+    msg.includes('utilities.sleep') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota')
+  );
 }
 
 /**
