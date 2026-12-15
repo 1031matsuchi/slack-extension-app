@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { sendDailyReminders } from '../apps/calendar-reminder-bot/services/reminder-service.js';
+import { pollExternalNotifications } from '../apps/calendar-reminder-bot/services/external-notify-service.js';
+import { REMINDER_SLOT, sendDailyReminders } from '../apps/calendar-reminder-bot/services/reminder-service.js';
 import { prisma } from '../lib/prisma.js';
 import { isValidConfigValue } from '../lib/slack-app-factory.js';
 
@@ -13,6 +14,27 @@ import { isValidConfigValue } from '../lib/slack-app-factory.js';
 const sendJson = (res, statusCode, payload) => {
   res.writeHead(statusCode, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(payload));
+};
+
+/**
+ * リクエスト URL のクエリパラメータから slot と mode を安全に解析する
+ * - slot: 'morning'（当日分） | 'evening'（翌日分） | null（JST 現在時刻で自動判定）
+ * - mode: 'all'（既定：両方実行） | 'reminder'（予定リマインドのみ） | 'external'（外部通知巡回のみ）
+ *
+ * @param {string | undefined} rawUrl - リクエスト URL
+ * @returns {{ slot: 'morning' | 'evening' | null, mode: 'all' | 'reminder' | 'external' }}
+ */
+const parseCronQuery = (rawUrl) => {
+  try {
+    const parsed = new URL(rawUrl || '/cron/remind', 'http://localhost');
+    const rawSlot = parsed.searchParams.get('slot');
+    const rawMode = parsed.searchParams.get('mode');
+    const slot = rawSlot === REMINDER_SLOT.MORNING || rawSlot === REMINDER_SLOT.EVENING ? rawSlot : null;
+    const mode = rawMode === 'reminder' || rawMode === 'external' ? rawMode : 'all';
+    return { slot, mode };
+  } catch {
+    return { slot: null, mode: 'all' };
+  }
 };
 
 /**
@@ -42,6 +64,7 @@ const verifyCronSecret = (req, expectedSecret) => {
 
 /**
  * 指定ワークスペース用の calendar-reminder-bot トークンを取得して Slack へメッセージを投稿する
+ * カレンダーリマインドおよび外部アプリ連携通知の両方で共通利用する
  *
  * @param {object} params - 投稿パラメータ
  * @param {string} params.workspaceId - Slack ワークスペースID
@@ -94,7 +117,9 @@ async function postReminderToSlack({ workspaceId, channelId, text, prismaClient,
 
 /**
  * POST /cron/remind エンドポイントのリクエストハンドラー
- * cron-job.org 等の外部スケジューラーから毎朝呼び出されることを想定している
+ * cron-job.org 等の外部スケジューラーから朝夕（8:00 JST / 18:00 JST）に呼び出される
+ * 「①カレンダーリマインド」と「②外部アプリ通知巡回」をそれぞれ独立した try...catch で実行し、
+ * 片方が失敗してももう片方の配信を止めない（Fault Isolation）
  *
  * @param {import('node:http').IncomingMessage} req - HTTP リクエスト
  * @param {import('node:http').ServerResponse} res - HTTP レスポンス
@@ -117,19 +142,85 @@ export async function handleCronRemindRequest(req, res, options = {}) {
   const prismaClient = options.prismaClient === undefined ? prisma : options.prismaClient;
   const fetchFn = options.fetchFn ?? fetch;
   const sendRemindersFn = options.sendDailyReminders ?? sendDailyReminders;
+  const pollExternalFn = options.pollExternalNotifications ?? pollExternalNotifications;
+  const { slot, mode } = parseCronQuery(req.url);
 
-  try {
-    const summary = await sendRemindersFn({
-      postMessage: (workspaceId, channelId, text) =>
-        postReminderToSlack({ workspaceId, channelId, text, prismaClient, env, fetchFn }),
-      prismaClient,
-      calendarClient: options.calendarClient,
-      targetDate: options.targetDate,
-    });
+  const postMessage = (workspaceId, channelId, text) =>
+    postReminderToSlack({ workspaceId, channelId, text, prismaClient, env, fetchFn });
 
-    sendJson(res, 200, { status: 'ok', summary });
-  } catch (error) {
-    console.error('Cron reminder execution failed:', error);
-    sendJson(res, 500, { error: error.message });
+  const runReminder = mode === 'all' || mode === 'reminder';
+  const runExternal = mode === 'all' || mode === 'external';
+
+  let reminderSummary = null;
+  let reminderError = null;
+  let externalSummary = null;
+  let externalError = null;
+
+  // ① カレンダー予定リマインドの配信（独立 try...catch で外部通知と隔離）
+  if (runReminder) {
+    try {
+      reminderSummary = await sendRemindersFn({
+        postMessage,
+        now: options.now,
+        slot,
+        prismaClient,
+        calendarClient: options.calendarClient,
+        targetDate: options.targetDate,
+        env,
+      });
+    } catch (error) {
+      console.error('Cron reminder execution failed:', error);
+      reminderError = error.message;
+    }
   }
+
+  // ② 外部アプリ連携通知の巡回・配信（独立 try...catch でカレンダーリマインドと隔離）
+  if (runExternal) {
+    try {
+      externalSummary = await pollExternalFn({
+        postMessage,
+        env,
+        prismaClient,
+        fetchFn,
+        timeoutMs: options.externalTimeoutMs,
+      });
+    } catch (error) {
+      console.error('Cron external notification execution failed:', error);
+      externalError = error.message;
+    }
+  }
+
+  const errors = [];
+  if (reminderError) {
+    errors.push(`reminder: ${reminderError}`);
+  }
+  if (externalError) {
+    errors.push(`external: ${externalError}`);
+  }
+
+  if (errors.length === 0) {
+    sendJson(res, 200, {
+      status: 'ok',
+      mode,
+      slot,
+      summary: reminderSummary,
+      externalSummary,
+    });
+    return;
+  }
+
+  // 実行対象のうち一部でも実質成功していれば 207 (partial_error)、全失敗なら 500 を返す
+  const reminderSucceeded = runReminder && !reminderError;
+  const externalActuallyRanAndSucceeded =
+    runExternal && !externalError && Boolean(externalSummary && externalSummary.sourcesTotal > 0);
+  const statusCode = reminderSucceeded || externalActuallyRanAndSucceeded ? 207 : 500;
+
+  sendJson(res, statusCode, {
+    status: statusCode === 207 ? 'partial_error' : 'error',
+    mode,
+    slot,
+    error: errors.join(' | '),
+    summary: reminderSummary,
+    externalSummary,
+  });
 }
