@@ -1702,8 +1702,62 @@ export const handleRequestDelete = async ({ ack, body, client, respond }) => {
 };
 
 /**
+ * 登録者へ送る削除依頼 DM 用の Block Kit を構築する
+ * 登録者が元チャンネルまで探しに戻らなくても済むよう、DM 上に「🗑️ この予定を削除する」ボタンを直接載せる
+ *
+ * @param {object} params - DM 表示パラメータ
+ * @param {string} params.clickerUserId - 削除を依頼したユーザーID
+ * @param {string} params.title - 対象予定のタイトル
+ * @param {string} params.channelId - 元の投稿があったチャンネルID
+ * @param {string} params.requestMessage - 依頼者からのメッセージ（空文字可）
+ * @param {object} params.payload - 削除ボタンに埋め込む登録情報
+ * @returns {{ text: string, blocks: Array<object> }} Slack 投稿用の text と blocks
+ */
+const buildDeleteRequestDmBlocks = ({ clickerUserId, title, channelId, requestMessage, payload }) => {
+  const lines = [`🙏 <@${clickerUserId}> さんから「${title}」（<#${channelId}>）の削除依頼が届きました。`];
+  if (requestMessage) {
+    lines.push(`メッセージ: ${requestMessage}`);
+  }
+  lines.push('不要であれば、下の「🗑️ この予定を削除する」ボタンから削除できます。');
+
+  const deletePayload = {
+    registrationId: payload.registrationId ?? null,
+    workspaceId: payload.workspaceId,
+    channelId: payload.channelId,
+    messageTs: payload.messageTs,
+    googleEventId: payload.googleEventId,
+    googleCalendarId: payload.googleCalendarId,
+    title,
+    registrantUserId: payload.registrantUserId,
+  };
+
+  const text = lines.join('\n');
+  return {
+    text,
+    blocks: [
+      {
+        type: 'section',
+        text: { type: 'mrkdwn', text },
+      },
+      {
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            text: { type: 'plain_text', text: '🗑️ この予定を削除する', emoji: true },
+            style: 'danger',
+            action_id: ACTION_DELETE_EVENT,
+            value: buildActionValue({ ...deletePayload, kind: 'delete-event' }),
+          },
+        ],
+      },
+    ],
+  };
+};
+
+/**
  * 削除依頼モーダル「依頼を送信する」の処理
- * スレッドで登録者をメンションして依頼とメッセージを伝え、依頼者本人には完了をこっそり知らせる
+ * 全体チャットを汚さず登録者の DM へ削除依頼と削除ボタンを送り、依頼者本人には完了をこっそり知らせる
  *
  * @param {object} args - Slack Bolt ビューハンドラー引数
  * @param {Function} args.ack - 3秒以内の応答用
@@ -1748,21 +1802,42 @@ export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logge
 
   const requestMessage =
     view?.state?.values?.[BLOCK_DELETE_REQUEST_MESSAGE]?.[INPUT_DELETE_REQUEST_MESSAGE]?.value?.trim() ?? '';
-  const lines = [`🙏 <@${clickerUserId}> さんが「${title}」の削除を依頼しました。`];
-  if (requestMessage) {
-    lines.push(`メッセージ: ${requestMessage}`);
-  }
-  lines.push(`<@${registrantUserId}> さん、不要であれば「🗑️ この予定を削除する」ボタンで削除してください。`);
-  await client.chat.postMessage({
-    channel: channelId,
-    thread_ts: messageTs,
-    text: lines.join('\n'),
+  const dmMessage = buildDeleteRequestDmBlocks({
+    clickerUserId,
+    title,
+    channelId,
+    requestMessage,
+    payload,
   });
+
+  // 全体チャット（チャンネル）ではなく、予定を登録した本人の DM へ直接送信する
+  try {
+    await client.chat.postMessage({
+      channel: registrantUserId,
+      text: dmMessage.text,
+      blocks: dmMessage.blocks,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+  } catch (error) {
+    logger?.error?.(error);
+    try {
+      await client.chat.postEphemeral({
+        channel: channelId,
+        user: clickerUserId,
+        text: `削除依頼の DM 送信に失敗しました。しばらく待ってから再度お試しください。（${error.message}）`,
+      });
+    } catch (notifyError) {
+      logger?.warn?.(`削除依頼失敗の通知に失敗しました: ${notifyError.message}`);
+    }
+    return { outcome: 'dm-error', error };
+  }
+
   try {
     await client.chat.postEphemeral({
       channel: channelId,
       user: clickerUserId,
-      text: `削除を依頼しました。<@${registrantUserId}> さんに通知しました。`,
+      text: `削除を依頼しました。<@${registrantUserId}> さんの DM に通知しました。`,
     });
   } catch (error) {
     logger?.warn?.(`削除依頼の完了通知に失敗しました: ${error.message}`);
