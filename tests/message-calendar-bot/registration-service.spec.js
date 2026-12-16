@@ -1816,4 +1816,130 @@ describe('message-calendar-bot registration service', () => {
     assert.strictEqual(result.outcome, 'deleted');
     assert.strictEqual(fakeClient.reactions.remove.mock.callCount(), 0);
   });
+
+  it('should scope findFirst fallback lookup by workspaceId when registrationId is absent', async () => {
+    const value = JSON.stringify({
+      kind: 'request-delete',
+      registrationId: null,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_shared_cal',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    });
+
+    await handleRequestDelete(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_TEAM_1' }, user: { id: 'U_STRANGER' }, actions: [{ value }], trigger_id: 'TRIG_WS' },
+        client: fakeClient,
+        respond: mock.fn(async () => ({})),
+        logger: fakeLogger,
+      },
+      { prismaClient: fakePrisma },
+    );
+
+    assert.strictEqual(fakePrisma.calendarEventRegistration.findFirst.mock.callCount(), 1);
+    assert.deepEqual(fakePrisma.calendarEventRegistration.findFirst.mock.calls[0].arguments[0].where, {
+      workspaceId: 'W_TEAM_1',
+      googleEventId: 'evt_shared_cal',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+    });
+  });
+
+  it('should forbid handleRequestDelete when DB registration belongs to another workspace', async () => {
+    fakePrisma.calendarEventRegistration.findUnique = mock.fn(async () => ({
+      id: 99,
+      workspaceId: 'W_OTHER_TEAM',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_99',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '他ワークスペース予定',
+      registrantUserId: 'U_OTHER',
+      status: 'registered',
+    }));
+    const respond = mock.fn(async () => ({}));
+    const value = JSON.stringify({
+      kind: 'request-delete',
+      registrationId: 99,
+      workspaceId: 'W_TEAM_1',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_99',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '他ワークスペース予定',
+      registrantUserId: 'U_OTHER',
+    });
+
+    const result = await handleRequestDelete(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_TEAM_1' }, user: { id: 'U_STRANGER' }, actions: [{ value }], trigger_id: 'TRIG_FORBID' },
+        client: fakeClient,
+        respond,
+        logger: fakeLogger,
+      },
+      { prismaClient: fakePrisma },
+    );
+
+    assert.strictEqual(result.outcome, 'forbidden');
+    assert.strictEqual(fakeClient.views.open.mock.callCount(), 0);
+    assert.strictEqual(respond.mock.calls[0].arguments[0].response_type, 'ephemeral');
+  });
+
+  it('should forbid handleDeleteRequestSubmit when payload or DB workspaceId does not match requester workspace', async () => {
+    // 1. payload.workspaceId 不一致
+    const mismatchPayload = {
+      kind: 'request-delete',
+      registrationId: 1,
+      workspaceId: 'W_OTHER_TEAM',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+    };
+    const res1 = await handleDeleteRequestSubmit(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_TEAM_1' }, user: { id: 'U_STRANGER' } },
+        view: { private_metadata: JSON.stringify(mismatchPayload), state: { values: {} } },
+        client: fakeClient,
+        logger: fakeLogger,
+      },
+      { prismaClient: fakePrisma },
+    );
+    assert.strictEqual(res1.outcome, 'forbidden');
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 0);
+
+    // 2. DB 上の registration.workspaceId 不一致
+    fakePrisma.calendarEventRegistration.findUnique = mock.fn(async () => ({
+      id: 1,
+      workspaceId: 'W_OTHER_TEAM',
+      channelId: 'C123',
+      messageTs: '1700000000.000100',
+      googleEventId: 'evt_1',
+      googleCalendarId: SINGLE_CALENDAR[0].googleCalendarId,
+      title: '架空テスト会議',
+      registrantUserId: 'U_REACTOR',
+      status: 'registered',
+    }));
+    const dbMismatchPayload = { ...mismatchPayload, workspaceId: 'W_TEAM_1' };
+    const res2 = await handleDeleteRequestSubmit(
+      {
+        ack: mock.fn(async () => ({})),
+        body: { team: { id: 'W_TEAM_1' }, user: { id: 'U_STRANGER' } },
+        view: { private_metadata: JSON.stringify(dbMismatchPayload), state: { values: {} } },
+        client: fakeClient,
+        logger: fakeLogger,
+      },
+      { prismaClient: fakePrisma },
+    );
+    assert.strictEqual(res2.outcome, 'forbidden');
+    assert.strictEqual(fakeClient.chat.postMessage.mock.callCount(), 0);
+  });
 });

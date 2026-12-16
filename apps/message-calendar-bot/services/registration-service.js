@@ -1520,6 +1520,7 @@ const findRegistrationRecord = async (prismaClient, payload, logger) => {
     if (payload.googleEventId && payload.googleCalendarId && typeof model.findFirst === 'function') {
       return await model.findFirst({
         where: {
+          ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
           googleEventId: payload.googleEventId,
           googleCalendarId: payload.googleCalendarId,
         },
@@ -1787,6 +1788,15 @@ export const handleRequestDelete = async ({ ack, body, client, respond, logger }
   // すでに削除済みの予定には再度の削除依頼を出せないようガードし、古いボタンも差し替える
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
   const registration = await findRegistrationRecord(db, value, logger);
+  // DB 上の登録記録が別ワークスペースに属している場合も拒否する
+  if (isWorkspaceMismatch(body, registration?.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
   if (registration?.status === 'deleted') {
     const title = registration.title ?? value.title ?? '予定';
     await respond?.({
@@ -1919,6 +1929,12 @@ export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logge
     return { outcome: 'invalid-value' };
   }
 
+  // リクエスト元と対象予定のワークスペースが異なる場合は拒否する（マルチワークスペース分離）
+  if (isWorkspaceMismatch(body, payload.workspaceId)) {
+    logger?.warn?.('handleDeleteRequestSubmit: 別ワークスペースの予定に対する削除依頼を拒否しました。');
+    return { outcome: 'forbidden' };
+  }
+
   const title = payload.title ?? '予定';
   const registrantUserId = payload.registrantUserId;
   const channelId = payload.channelId;
@@ -1938,6 +1954,11 @@ export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logge
   // モーダル入力中にすでに予定が削除されていた場合は、DM を送らず依頼者へ案内する
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
   const registration = await findRegistrationRecord(db, payload, logger);
+  // DB 上の登録記録が別ワークスペースに属している場合も拒否する
+  if (isWorkspaceMismatch(body, registration?.workspaceId)) {
+    logger?.warn?.('handleDeleteRequestSubmit: DB 上の別ワークスペースの予定に対する削除依頼を拒否しました。');
+    return { outcome: 'forbidden' };
+  }
   if (registration?.status === 'deleted') {
     await syncSourceMessageAsDeleted({
       client,
