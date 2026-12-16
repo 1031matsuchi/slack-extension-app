@@ -1496,6 +1496,78 @@ export const isPrimaryOwner = async (client, userId, logger) => {
 };
 
 /**
+ * 登録記録（status を問わず最新1件）を DB から探す
+ * 削除済み（status='deleted'）かどうかの判定や削除実行時の正本参照に使う
+ * DB 未接続・モデル未生成・一時的な取得失敗時は null を返し、処理全体を止めない
+ *
+ * @param {object | null} prismaClient - PrismaClient（DI用）
+ * @param {object} payload - registrationId / googleEventId / googleCalendarId を含むペイロード
+ * @param {object} [logger] - ロガー
+ * @returns {Promise<object | null>} 登録記録、または見つからない場合は null
+ */
+const findRegistrationRecord = async (prismaClient, payload, logger) => {
+  const model = prismaClient?.calendarEventRegistration;
+  if (!model || !payload) {
+    return null;
+  }
+  try {
+    if (payload.registrationId && typeof model.findUnique === 'function') {
+      const found = await model.findUnique({ where: { id: payload.registrationId } });
+      if (found) {
+        return found;
+      }
+    }
+    if (payload.googleEventId && payload.googleCalendarId && typeof model.findFirst === 'function') {
+      return await model.findFirst({
+        where: {
+          ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+          googleEventId: payload.googleEventId,
+          googleCalendarId: payload.googleCalendarId,
+        },
+        orderBy: { id: 'desc' },
+      });
+    }
+  } catch (error) {
+    logger?.warn?.(`登録記録の参照に失敗しました: ${error.message}`);
+  }
+  return null;
+};
+
+/**
+ * DM 経由での削除完了時などに、元チャンネルのスレッドにある完了メッセージを削除済み表示へ差し替える
+ * ボタンを残したままだと何度でも削除依頼できてしまうため、blocks を空にしてボタンを消去する
+ * 補助的な画面更新のため、失敗しても削除自体の完了は妨げない
+ *
+ * @param {object} params - 更新パラメータ
+ * @param {object} params.client - Slack WebClient
+ * @param {object} [params.body] - アクション／ビューのペイロード（同一メッセージへの二重更新防止用）
+ * @param {string | null} [params.sourceChannelId] - 元スレッドのチャンネルID
+ * @param {string | null} [params.sourceMessageTs] - 元スレッドの完了メッセージ ts
+ * @param {string} params.title - 予定のタイトル
+ * @param {object} [params.logger] - ロガー
+ * @returns {Promise<void>}
+ */
+const syncSourceMessageAsDeleted = async ({ client, body, sourceChannelId, sourceMessageTs, title, logger }) => {
+  if (!sourceChannelId || !sourceMessageTs || typeof client?.chat?.update !== 'function') {
+    return;
+  }
+  // 押されたメッセージ自身が元スレッドのメッセージなら respond(replace_original: true) で差し替え済み
+  if (body?.channel?.id === sourceChannelId && body?.message?.ts === sourceMessageTs) {
+    return;
+  }
+  try {
+    await client.chat.update({
+      channel: sourceChannelId,
+      ts: sourceMessageTs,
+      text: `🗑️ 「${title}」はカレンダーから削除されました。`,
+      blocks: [],
+    });
+  } catch (error) {
+    logger?.warn?.(`元スレッドの完了メッセージ更新に失敗しました: ${error.message}`);
+  }
+};
+
+/**
  * 予定削除ボタン押下時の処理（MC-05）
  * 登録者本人またはワークスペース管理者（Primary Owner）のみ削除できる
  *
@@ -1528,10 +1600,7 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
   const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
 
   // 登録記録が残っている場合はそちらを正とし、無ければボタン内の情報で削除する
-  let registration = null;
-  if (value.registrationId && db?.calendarEventRegistration) {
-    registration = await db.calendarEventRegistration.findUnique({ where: { id: value.registrationId } });
-  }
+  const registration = await findRegistrationRecord(db, value, logger);
   const registrantUserId = registration?.registrantUserId ?? value.registrantUserId;
   const title = registration?.title ?? value.title ?? '予定';
   const googleEventId = registration?.googleEventId ?? value.googleEventId;
@@ -1548,6 +1617,20 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
       replace_original: false,
     });
     return { outcome: 'forbidden' };
+  }
+
+  // すでに削除済みの予定に対する二重削除を防ぎ、古いボタンも削除済み表示へ差し替える
+  if (registration?.status === 'deleted') {
+    await respond?.({ text: `🗑️ 「${title}」はすでにカレンダーから削除されています。`, replace_original: true });
+    await syncSourceMessageAsDeleted({
+      client,
+      body,
+      sourceChannelId: value.sourceChannelId,
+      sourceMessageTs: value.sourceMessageTs,
+      title,
+      logger,
+    });
+    return { outcome: 'already-deleted', googleEventId };
   }
 
   // 削除権限: 登録者本人、またはワークスペース管理者（Primary Owner）のみ
@@ -1579,14 +1662,34 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
       });
     }
 
-    // 元メッセージの ✅ を外す（失敗しても削除自体は完了扱いとする）
+    // 同一メッセージに有効な登録が他に残っていない場合のみ、元メッセージの ✅ を外す
+    // （複数予定登録で一部だけ削除した場合に、残りの予定の ✅ まで消さないため）
+    // ※ ユーザーが付けた 📅 リアクションは Slack API の仕様上 Bot から外せない
+    let hasRemainingActive = false;
     try {
-      await client.reactions.remove({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
+      const remaining = await findActiveRegistration(db, workspaceId, channelId, messageTs);
+      hasRemainingActive = Boolean(remaining);
     } catch (error) {
-      logger?.warn?.(`✅ リアクションの除去に失敗しました: ${error.message}`);
+      logger?.warn?.(`残存する登録記録の確認に失敗しました: ${error.message}`);
+    }
+    if (!hasRemainingActive && channelId && messageTs) {
+      try {
+        await client.reactions.remove({ channel: channelId, timestamp: messageTs, name: COMPLETED_REACTION });
+      } catch (error) {
+        logger?.warn?.(`✅ リアクションの除去に失敗しました: ${error.message}`);
+      }
     }
 
     await respond?.({ text: `🗑️ 「${title}」をカレンダーから削除しました。`, replace_original: true });
+    // DM 経由で削除された場合も元スレッドのボタンが残らないよう、元スレッドの完了メッセージを更新する
+    await syncSourceMessageAsDeleted({
+      client,
+      body,
+      sourceChannelId: value.sourceChannelId,
+      sourceMessageTs: value.sourceMessageTs,
+      title,
+      logger,
+    });
     return { outcome: 'deleted', googleEventId };
   } catch (error) {
     logger?.error?.(error);
@@ -1657,9 +1760,11 @@ export const buildDeleteRequestModal = (payload) => ({
  * @param {object} args.body - アクションのペイロード
  * @param {object} args.client - Slack WebClient
  * @param {Function} [args.respond] - 元メッセージ差し替え用
+ * @param {object} [args.logger] - ロガー
+ * @param {object} [deps={}] - DI用オプション（prismaClient）
  * @returns {Promise<object>} 処理結果
  */
-export const handleRequestDelete = async ({ ack, body, client, respond }) => {
+export const handleRequestDelete = async ({ ack, body, client, respond, logger }, deps = {}) => {
   await ack();
   const clickerUserId = body?.user?.id;
   const value = parseActionValue(body?.actions?.[0]?.value ?? '');
@@ -1667,12 +1772,41 @@ export const handleRequestDelete = async ({ ack, body, client, respond }) => {
     await respond?.({ text: '依頼対象を読み取れませんでした。', replace_original: false });
     return { outcome: 'invalid-value' };
   }
+  if (isWorkspaceMismatch(body, value.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
   if (!clickerUserId) {
     await respond?.({ text: '依頼者を特定できませんでした。', response_type: 'ephemeral', replace_original: false });
     return { outcome: 'unknown-requester' };
   }
 
-  const registrantUserId = value.registrantUserId;
+  // すでに削除済みの予定には再度の削除依頼を出せないようガードし、古いボタンも差し替える
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+  const registration = await findRegistrationRecord(db, value, logger);
+  // DB 上の登録記録が別ワークスペースに属している場合も拒否する
+  if (isWorkspaceMismatch(body, registration?.workspaceId)) {
+    await respond?.({
+      text: '別ワークスペースの予定に対する操作はできません。',
+      response_type: 'ephemeral',
+      replace_original: false,
+    });
+    return { outcome: 'forbidden' };
+  }
+  if (registration?.status === 'deleted') {
+    const title = registration.title ?? value.title ?? '予定';
+    await respond?.({
+      text: `🗑️ 「${title}」はすでにカレンダーから削除されています。`,
+      replace_original: true,
+    });
+    return { outcome: 'already-deleted' };
+  }
+
+  const registrantUserId = registration?.registrantUserId ?? value.registrantUserId;
 
   // 自分が登録した予定の場合は依頼ではなく削除ボタンを使うよう案内する
   if (clickerUserId === registrantUserId) {
@@ -1693,10 +1827,18 @@ export const handleRequestDelete = async ({ ack, body, client, respond }) => {
     return { outcome: 'unknown-registrant' };
   }
 
+  // DM 経由で削除されたときに元スレッドの完了メッセージも差し替えられるよう、押されたメッセージ位置を引き継ぐ
+  const sourceChannelId = body?.channel?.id ?? value.channelId ?? null;
+  const modalPayload = {
+    ...value,
+    ...(sourceChannelId ? { sourceChannelId } : {}),
+    ...(body?.message?.ts ? { sourceMessageTs: body.message.ts } : {}),
+  };
+
   // メッセージ欄付きの依頼モーダルを開く（送信はモーダルの送信ハンドラーで行う）
   await client.views.open({
     trigger_id: body?.trigger_id,
-    view: buildDeleteRequestModal(value),
+    view: buildDeleteRequestModal(modalPayload),
   });
   return { outcome: 'awaiting-delete-request' };
 };
@@ -1729,6 +1871,8 @@ const buildDeleteRequestDmBlocks = ({ clickerUserId, title, channelId, requestMe
     googleCalendarId: payload.googleCalendarId,
     title,
     registrantUserId: payload.registrantUserId,
+    ...(payload.sourceChannelId ? { sourceChannelId: payload.sourceChannelId } : {}),
+    ...(payload.sourceMessageTs ? { sourceMessageTs: payload.sourceMessageTs } : {}),
   };
 
   const text = lines.join('\n');
@@ -1765,9 +1909,10 @@ const buildDeleteRequestDmBlocks = ({ clickerUserId, title, channelId, requestMe
  * @param {object} args.view - 送信されたモーダルの内容
  * @param {object} args.client - Slack WebClient
  * @param {object} args.logger - ロガー
+ * @param {object} [deps={}] - DI用オプション（prismaClient）
  * @returns {Promise<object>} 処理結果
  */
-export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logger }) => {
+export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logger }, deps = {}) => {
   await ack();
   const clickerUserId = body?.user?.id;
   const payload = parseActionValue(view?.private_metadata ?? '');
@@ -1784,6 +1929,12 @@ export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logge
     return { outcome: 'invalid-value' };
   }
 
+  // リクエスト元と対象予定のワークスペースが異なる場合は拒否する（マルチワークスペース分離）
+  if (isWorkspaceMismatch(body, payload.workspaceId)) {
+    logger?.warn?.('handleDeleteRequestSubmit: 別ワークスペースの予定に対する削除依頼を拒否しました。');
+    return { outcome: 'forbidden' };
+  }
+
   const title = payload.title ?? '予定';
   const registrantUserId = payload.registrantUserId;
   const channelId = payload.channelId;
@@ -1798,6 +1949,35 @@ export const handleDeleteRequestSubmit = async ({ ack, body, view, client, logge
       logger?.error?.(error);
     }
     return { outcome: 'unknown-registrant' };
+  }
+
+  // モーダル入力中にすでに予定が削除されていた場合は、DM を送らず依頼者へ案内する
+  const db = deps.prismaClient === undefined ? prisma : deps.prismaClient;
+  const registration = await findRegistrationRecord(db, payload, logger);
+  // DB 上の登録記録が別ワークスペースに属している場合も拒否する
+  if (isWorkspaceMismatch(body, registration?.workspaceId)) {
+    logger?.warn?.('handleDeleteRequestSubmit: DB 上の別ワークスペースの予定に対する削除依頼を拒否しました。');
+    return { outcome: 'forbidden' };
+  }
+  if (registration?.status === 'deleted') {
+    await syncSourceMessageAsDeleted({
+      client,
+      body,
+      sourceChannelId: payload.sourceChannelId,
+      sourceMessageTs: payload.sourceMessageTs,
+      title: registration.title ?? title,
+      logger,
+    });
+    try {
+      await client.chat.postEphemeral({
+        channel: channelId,
+        user: clickerUserId,
+        text: `「${registration.title ?? title}」はすでに削除されているため、削除依頼は送信しませんでした。`,
+      });
+    } catch (error) {
+      logger?.warn?.(`削除済み案内の通知に失敗しました: ${error.message}`);
+    }
+    return { outcome: 'already-deleted' };
   }
 
   const requestMessage =
