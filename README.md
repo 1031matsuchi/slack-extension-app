@@ -13,7 +13,7 @@ Node.js マルチ Bot 相乗り基盤（Render 1インスタンス）と Google 
 | サブシステム | 配置先 | 主な役割 |
 | :--- | :--- | :--- |
 | **① 年間行事予定インポーター**<br>（GAS Web アプリ） | `gas/excel-calendar-importer/`<br>*(タスク3で雛形配置予定)* | 年間行事予定 Excel をブラウザから読み込み、AI（Gemini）で予定を抽出して複数の校内共有 Google カレンダーへ一括登録する（チーム共通アカウントで「自分として実行」＋簡易パスコード認証）。 |
-| **② Slack 予定登録 Bot** | `apps/message-calendar-bot/` | Slack 投稿への 📅 / 📆 リアクションを起点に AI で予定を抽出し、ワークスペースごとに DB 管理された共有 Google カレンダーへ登録する（`✅` 付与・重複登録防止・Slack 上での予定削除を含む MVP）。 |
+| **② Slack 予定登録 Bot** | `apps/message-calendar-bot/` | Slack 投稿への 🗓️ リアクションを起点に AI で予定を抽出し、ワークスペースごとに DB 管理された共有 Google カレンダーへ登録する（`✅` 付与・重複登録防止・Slack 上での予定削除を含む MVP）。 |
 | **③ 予定リマインド ＋ 外部アプリ連携通知 Bot** | `apps/calendar-reminder-bot/` | `cron-job.org` からの定期実行をトリガーに、① Google カレンダーの予定リマインド、② 他学生が開発した外部アプリ API からの Pull 型通知を同一チャンネルへ配信する（1 API 5秒タイムアウト・重複通知防止）。 |
 
 ### システム全体構成図

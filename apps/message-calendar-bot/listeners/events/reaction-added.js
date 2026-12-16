@@ -2,7 +2,7 @@ import { handleReactionAdded, TRIGGER_REACTIONS } from '../../services/registrat
 
 /**
  * reaction_added イベントのリスナー（入口）
- * 📅 / 📆 リアクションだけをサービス層へ渡し、それ以外はここで無視する
+ * 🗓️ リアクションだけをサービス層へ渡し、それ以外はここで無視する
  * 相乗り環境で他 Bot を巻き込んで停止しないよう、全体を try...catch で保護している
  * サービス層の呼び出しに失敗しても、ここで logger.error に記録して処理を終える
  *
@@ -22,7 +22,7 @@ export const reactionAddedCallback = async ({ event, body, context, client, logg
       return;
     }
 
-    // 起動トリガー（📅 / 📆）以外はここで無視し、サービス層を呼ばない
+    // 起動トリガー（🗓️）以外はここで無視し、サービス層を呼ばない
     if (!TRIGGER_REACTIONS.includes(event?.reaction)) {
       return;
     }

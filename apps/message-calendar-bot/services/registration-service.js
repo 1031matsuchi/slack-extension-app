@@ -2,12 +2,12 @@ import { deleteEvent, findSimilarEvents, getRegistrationCalendars, insertEvent }
 import { prisma } from '../../../lib/prisma.js';
 import { extractEventsFromText, extractMessageText, formatEventSummary } from './event-extraction.js';
 
-// 📅 / 📆 リアクションを起点に予定登録・削除を行う Bot の中核フロー
+// 🗓️ リアクションを起点に予定登録・削除を行う Bot の中核フロー
 // リスナー（Slack とのやり取り）と分離し、ここでは業務ロジックだけを扱う
 // Slack の client への依存は引数で受け取り、Google カレンダー・DB・Gemini 呼び出しは DI 可能にしてある
 
-/** 起動トリガーとなるリアクション名（📅 calendar / 📆 date・tear_off_calendar / 🗓️ spiral_calendar_pad・spiral_calendar） */
-export const TRIGGER_REACTIONS = ['calendar', 'date', 'tear_off_calendar', 'spiral_calendar_pad', 'spiral_calendar'];
+/** 起動トリガーとなるリアクション名（🗓️ spiral_calendar_pad / クライアント互換エイリアス spiral_calendar） */
+export const TRIGGER_REACTIONS = ['spiral_calendar_pad', 'spiral_calendar'];
 
 /** 登録完了時に元メッセージへ付与するリアクション名（✅） */
 export const COMPLETED_REACTION = 'white_check_mark';
@@ -705,7 +705,7 @@ const buildDuplicateNoticeBlocks = (registration, base) => {
  * @param {string} params.workspaceId - Slack ワークスペースID
  * @param {string} params.channelId - Slack チャンネルID
  * @param {string} params.messageTs - 元メッセージのタイムスタンプ
- * @param {string} params.reactorUserId - 📅 リアクションを付けたユーザーID
+ * @param {string} params.reactorUserId - 🗓️ リアクションを付けたユーザーID
  * @param {object} params.event - 正規化された予定データ
  * @param {object} params.calendar - 登録先カレンダー
  * @param {object} params.client - Slack WebClient
@@ -796,7 +796,7 @@ export const registerToCalendar = async (
 };
 
 /**
- * 📅 / 📆 リアクション付与を起点とする予定登録フロー全体を実行する
+ * 🗓️ リアクション付与を起点とする予定登録フロー全体を実行する
  * 重複防止・Gemini 抽出・カレンダー選択（複数ある場合）・登録・✅付与までを行う
  *
  * @param {object} args - Slack Bolt イベントハンドラー引数
@@ -880,7 +880,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
           client,
           channelId,
           messageTs,
-          'このメッセージはすでに登録済みです。登録内容を変更したい場合は、登録完了メッセージの「🗑️ この予定を削除する」ボタンで削除してから、再度 📅 を付けてください。',
+          'このメッセージはすでに登録済みです。登録内容を変更したい場合は、登録完了メッセージの「🗑️ この予定を削除する」ボタンで削除してから、再度 🗓️ を付けてください。',
           logger,
         );
       }
@@ -924,7 +924,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         channelId,
         messageTs,
         loadingMessageTs,
-        text: `予定の読み取り中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        text: `予定の読み取り中にエラーが発生しました。しばらく待ってから再度 🗓️ を付けてみてください。（${error.message}）`,
         logger,
       });
       return { outcome: 'extraction-error', error };
@@ -938,7 +938,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         channelId,
         messageTs,
         loadingMessageTs,
-        text: 'このメッセージからは予定として読み取れる日時が見つかりませんでした。日時が分かる形で投稿し直してから、再度 📅 を付けてみてください。',
+        text: 'このメッセージからは予定として読み取れる日時が見つかりませんでした。日時が分かる形で投稿し直してから、再度 🗓️ を付けてみてください。',
         logger,
       });
       return { outcome: 'no-event' };
@@ -962,7 +962,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         channelId,
         messageTs,
         loadingMessageTs,
-        text: `登録先カレンダーの取得中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+        text: `登録先カレンダーの取得中にエラーが発生しました。しばらく待ってから再度 🗓️ を付けてみてください。（${error.message}）`,
         logger,
       });
       return { outcome: 'calendars-timeout', error };
@@ -974,7 +974,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
         channelId,
         messageTs,
         loadingMessageTs,
-        text: '連携する Google カレンダーが設定されていません。アプリのホーム画面からカレンダーを設定してから、再度 📅 を付けてください。',
+        text: '連携する Google カレンダーが設定されていません。アプリのホーム画面からカレンダーを設定してから、再度 🗓️ を付けてください。',
         logger,
       });
       return { outcome: 'no-calendar' };
@@ -1109,7 +1109,7 @@ export const handleReactionAdded = async ({ event, body, context, client, logger
       channelId,
       messageTs,
       loadingMessageTs,
-      text: `予定の登録中にエラーが発生しました。しばらく待ってから再度 📅 を付けてみてください。（${error.message}）`,
+      text: `予定の登録中にエラーが発生しました。しばらく待ってから再度 🗓️ を付けてみてください。（${error.message}）`,
       logger,
     });
     return { outcome: 'error', error };
@@ -1140,7 +1140,7 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
 
   if ((!isMultiSubmit && !isLegacySingle) || !value?.event) {
     await respond?.({
-      text: '選択内容を読み取れませんでした。元メッセージへ再度 📅 を付けてみてください。',
+      text: '選択内容を読み取れませんでした。元メッセージへ再度 🗓️ を付けてみてください。',
       replace_original: false,
     });
     return { outcome: 'invalid-value' };
@@ -1343,7 +1343,7 @@ export const handleSelectCalendar = async ({ ack, body, client, respond, logger 
 
 /**
  * 似た予定の確認ボタン押下時の処理（MC-06）
- * 「🗑️ 前のを削除して登録」: 似た予定を削除してから新規登録する（📅 を付けた本人または Primary Owner のみ）
+ * 「🗑️ 前のを削除して登録」: 似た予定を削除してから新規登録する（🗓️ を付けた本人または Primary Owner のみ）
  * 「このまま登録する」: 似た予定を残したまま新規登録する
  * 「登録しない」: 登録を中止する
  *
@@ -1362,7 +1362,7 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
   const value = parseActionValue(body?.actions?.[0]?.value ?? '');
   if (value?.kind !== 'confirm-similar' || !value?.event || !value?.calendarId || !value?.choice) {
     await respond?.({
-      text: '確認内容を読み取れませんでした。元メッセージへ再度 📅 を付けてみてください。',
+      text: '確認内容を読み取れませんでした。元メッセージへ再度 🗓️ を付けてみてください。',
       replace_original: false,
     });
     return { outcome: 'invalid-value' };
@@ -1397,12 +1397,12 @@ export const handleSimilarConfirmation = async ({ ack, body, client, respond, lo
   try {
     let deletedCount = 0;
     if (value.choice === 'replace') {
-      // 前の予定を削除するのは、📅 を付けた本人またはワークスペース管理者（Primary Owner）のみ
+      // 前の予定を削除するのは、🗓️ を付けた本人またはワークスペース管理者（Primary Owner）のみ
       const isReactor = clickerUserId && clickerUserId === value.reactorUserId;
       const isOwner = !isReactor && clickerUserId ? await isPrimaryOwner(client, clickerUserId, logger) : false;
       if (!isReactor && !isOwner) {
         await respond?.({
-          text: '前の予定を削除できるのは、📅 を付けた本人またはワークスペース管理者です。',
+          text: '前の予定を削除できるのは、🗓️ を付けた本人またはワークスペース管理者です。',
           response_type: 'ephemeral',
           replace_original: false,
         });
@@ -1654,7 +1654,7 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
       googleCalendarId,
     });
 
-    // 登録記録を削除済みに更新する（削除後に同じメッセージへ再度 📅 を付けると再登録できる）
+    // 登録記録を削除済みに更新する（削除後に同じメッセージへ再度 🗓️ を付けると再登録できる）
     if (registration && db?.calendarEventRegistration) {
       await db.calendarEventRegistration.update({
         where: { id: registration.id },
@@ -1664,7 +1664,7 @@ export const handleDeleteEvent = async ({ ack, body, client, respond, logger }, 
 
     // 同一メッセージに有効な登録が他に残っていない場合のみ、元メッセージの ✅ を外す
     // （複数予定登録で一部だけ削除した場合に、残りの予定の ✅ まで消さないため）
-    // ※ ユーザーが付けた 📅 リアクションは Slack API の仕様上 Bot から外せない
+    // ※ ユーザーが付けた 🗓️ リアクションは Slack API の仕様上 Bot から外せない
     let hasRemainingActive = false;
     try {
       const remaining = await findActiveRegistration(db, workspaceId, channelId, messageTs);
