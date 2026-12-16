@@ -11,7 +11,7 @@
 
 ### 対象サブシステム（3サブシステム構成・モノレポ同居）
 1. **年間行事予定インポーター（GAS Web アプリ）**: `gas/excel-calendar-importer/`（※タスク3で雛形配置予定）。チーム共通 Gmail（`akitacore.stamina@gmail.com`）で「自分として実行」デプロイ＋簡易パスコード認証を行い、年間予定 Excel から複数の校内共有 Google カレンダーへ一括登録する。
-2. **Slack 予定登録 Bot**: `apps/message-calendar-bot/`。Slack 投稿への `📅`/`📆` リアクションを起点に AI で予定を抽出し、DB 管理された共有カレンダーの選択ボタン経由で登録・`✅` 付与・重複防止・Slack 上での予定削除を行う（MVP）。
+2. **Slack 予定登録 Bot**: `apps/message-calendar-bot/`。Slack 投稿への `🗓️` リアクションを起点に AI で予定を抽出し、DB 管理された共有カレンダーの選択ボタン経由で登録・`✅` 付与・重複防止・Slack 上での予定削除を行う（MVP）。
 3. **予定リマインド ＋ 外部アプリ連携通知 Bot**: `apps/calendar-reminder-bot/`。`cron-job.org` からの定期実行をトリガーに、Google カレンダーの予定リマインドおよび他学生開発の外部アプリ API からの Pull 型通知を同一チャンネルへ配信する。
 
 ---

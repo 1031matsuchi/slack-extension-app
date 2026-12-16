@@ -13,7 +13,7 @@ describe('message-calendar-bot reaction_added listener', () => {
     };
     baseArgs = {
       event: {
-        reaction: 'calendar',
+        reaction: 'spiral_calendar_pad',
         user: 'U_REACTOR',
         event_ts: '1795728000',
         item: { type: 'message', channel: 'C123', ts: '1700000000.000100' },
@@ -33,13 +33,25 @@ describe('message-calendar-bot reaction_added listener', () => {
     assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
   });
 
-  it('should delegate the spiral calendar reaction (🗓️) to the registration service', async () => {
+  it('should delegate the spiral_calendar alias reaction (🗓️) to the registration service', async () => {
     const handleFn = mock.fn(async () => ({ outcome: 'registered' }));
-    const args = { ...baseArgs, event: { ...baseArgs.event, reaction: 'spiral_calendar_pad' } };
+    const args = { ...baseArgs, event: { ...baseArgs.event, reaction: 'spiral_calendar' } };
 
     await reactionAddedCallback(args, { handleReactionAddedFn: handleFn });
 
     assert.strictEqual(handleFn.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
+  });
+
+  it('should ignore other calendar reactions (📅 / 📆) without calling the service', async () => {
+    for (const ignoredReaction of ['calendar', 'date', 'tear_off_calendar']) {
+      const handleFn = mock.fn(async () => ({ outcome: 'registered' }));
+      const args = { ...baseArgs, event: { ...baseArgs.event, reaction: ignoredReaction } };
+
+      await reactionAddedCallback(args, { handleReactionAddedFn: handleFn });
+
+      assert.strictEqual(handleFn.mock.callCount(), 0, `${ignoredReaction} should be ignored`);
+    }
     assert.strictEqual(fakeLogger.error.mock.callCount(), 0);
   });
 
@@ -65,7 +77,7 @@ describe('message-calendar-bot reaction_added listener', () => {
   it('should warn when required identifiers are missing', async () => {
     const handleFn = mock.fn(async () => ({ outcome: 'registered' }));
     const args = {
-      event: { reaction: 'calendar', item: { type: 'message' } },
+      event: { reaction: 'spiral_calendar_pad', item: { type: 'message' } },
       context: {},
       client: {},
       logger: fakeLogger,

@@ -80,7 +80,7 @@ describe('message-calendar-bot registration service', () => {
 
   const baseEventArgs = (overrides = {}) => ({
     event: {
-      reaction: 'calendar',
+      reaction: 'spiral_calendar_pad',
       user: 'U_REACTOR',
       event_ts: '1795728000',
       item: { type: 'message', channel: 'C123', ts: '1700000000.000100' },
@@ -132,6 +132,16 @@ describe('message-calendar-bot registration service', () => {
     const requestButton = completion.blocks[1].elements[1];
     assert.strictEqual(requestButton.action_id, ACTION_REQUEST_DELETE);
     assert.strictEqual(parseActionValue(requestButton.value).kind, 'request-delete');
+  });
+
+  it('should ignore non-spiral calendar reactions (calendar / date / tear_off_calendar)', async () => {
+    const deps = baseDeps();
+
+    for (const ignoredReaction of ['calendar', 'date', 'tear_off_calendar']) {
+      const result = await handleReactionAdded(baseEventArgs({ reaction: ignoredReaction }), deps);
+      assert.strictEqual(result.outcome, 'ignored-reaction', `${ignoredReaction} should be ignored`);
+    }
+    assert.strictEqual(deps.insertEventFn.mock.callCount(), 0);
   });
 
   it('should resolve registration calendars without the reactor user ID', async () => {
@@ -1189,7 +1199,7 @@ describe('message-calendar-bot registration service', () => {
     const result = await handleReactionAdded(
       {
         event: {
-          reaction: 'calendar',
+          reaction: 'spiral_calendar_pad',
           user: 'U_REACTOR',
           event_ts: '1700000001.000000',
           item: { type: 'message', channel: 'C123', ts: '1700000000.000999' },
@@ -1276,7 +1286,7 @@ describe('message-calendar-bot registration service', () => {
     const result = await handleReactionAdded(
       {
         event: {
-          reaction: 'calendar',
+          reaction: 'spiral_calendar_pad',
           user: 'U_REACTOR',
           event_ts: '1700000001.000000',
           item: { type: 'message', channel: 'C123', ts: '1700000000.001000' },
@@ -1312,7 +1322,7 @@ describe('message-calendar-bot registration service', () => {
     const result = await handleReactionAdded(
       {
         event: {
-          reaction: 'calendar',
+          reaction: 'spiral_calendar_pad',
           user: 'U_REACTOR',
           event_ts: '1700000001.000000',
           item: { type: 'message', channel: 'C123', ts: '1700000000.001001' },
