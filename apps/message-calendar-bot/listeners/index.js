@@ -9,6 +9,7 @@ export const registerListeners = (app) => {
     appName: 'message-calendar-bot',
     includeReminderOptions: false,
     includeSharedCalendars: true,
+    serviceAccountCommand: '/mc-email',
   });
   events.register(app);
   actions.register(app);

@@ -10,8 +10,10 @@ import {
   buildAppHomeView,
   buildCalendarManagerModal,
   buildReminderChannelModal,
+  buildServiceAccountEmailResponse,
   buildSettingsModal,
   buildSharedCalendarModal,
+  buildWelcomeSetupDmPayload,
   registerSetupUiListeners,
   sendWelcomeSetupDm,
   VIEW_REMINDER_CHANNEL_MODAL,
@@ -24,6 +26,7 @@ const createMockApp = () => {
     events: new Map(),
     actions: new Map(),
     views: new Map(),
+    commands: new Map(),
   };
   return {
     handlers,
@@ -35,6 +38,9 @@ const createMockApp = () => {
     },
     view(id, fn) {
       handlers.views.set(id, fn);
+    },
+    command(name, fn) {
+      handlers.commands.set(name, fn);
     },
   };
 };
@@ -71,7 +77,9 @@ describe('slack-setup-ui', () => {
     const serialized = JSON.stringify(view);
     assert(serialized.includes('cal@gmail.com'));
     assert(serialized.includes('<#C999>'));
-    assert(serialized.includes('bot@project.iam.gserviceaccount.com'));
+    // ホームタブをシンプルに保つため、事前準備手順やサービスアカウントのメールアドレスは表示しない
+    assert(!serialized.includes('事前準備'));
+    assert(!serialized.includes('bot@project.iam.gserviceaccount.com'));
     assert(serialized.includes(ACTION_OPEN_SETTINGS));
     assert(serialized.includes(ACTION_SELECT_SCHEDULE_DATE));
   });
@@ -241,13 +249,17 @@ describe('slack-setup-ui', () => {
     await sendWelcomeSetupDm({
       installation: { bot: { token: 'xoxb-new' }, user: { id: 'U_INSTALLER' } },
       appName: 'message-calendar-bot',
+      serviceAccountEmail: 'sa@project.iam.gserviceaccount.com',
       fetchFn: fetchMock,
     });
 
     assert.strictEqual(fetchMock.mock.callCount(), 1);
     const body = JSON.parse(fetchMock.mock.calls[0].arguments[1].body);
     assert.strictEqual(body.channel, 'U_INSTALLER');
-    assert(JSON.stringify(body.blocks).includes(ACTION_OPEN_SETTINGS));
+    const serializedBlocks = JSON.stringify(body.blocks);
+    assert(serializedBlocks.includes(ACTION_OPEN_SETTINGS));
+    assert(serializedBlocks.includes('sa@project.iam.gserviceaccount.com'));
+    assert(serializedBlocks.includes('/mc-email'));
 
     // 例外が起きても外へ投げないことを確認
     const failingFetch = mock.fn(async () => {
@@ -257,6 +269,7 @@ describe('slack-setup-ui', () => {
       sendWelcomeSetupDm({
         installation: { bot: { token: 'xoxb-new' }, user: { id: 'U_INSTALLER' } },
         appName: 'message-calendar-bot',
+        serviceAccountEmail: 'sa@project.iam.gserviceaccount.com',
         fetchFn: failingFetch,
       }),
     );
@@ -1024,5 +1037,105 @@ describe('slack-setup-ui', () => {
       logger: fakeLogger,
     });
     assert.strictEqual(upsertMock.mock.calls[1].arguments[1].label, 'cal-1@group.calendar.google.com');
+  });
+
+  it('should build tailored welcome setup DM payloads for each bot and fallback', () => {
+    const mcDm = buildWelcomeSetupDmPayload({
+      appName: 'message-calendar-bot',
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+    });
+    const mcText = JSON.stringify(mcDm);
+    assert(mcText.includes('bot@project.iam.gserviceaccount.com'));
+    assert(mcText.includes('設定と共有'));
+    assert(mcText.includes('カレンダーの統合'));
+    assert(mcText.includes('📅'));
+    assert(mcText.includes('/mc-email'));
+    assert(mcText.includes(ACTION_OPEN_SETTINGS));
+    assert(!mcText.includes(ACTION_OPEN_REMINDER_CHANNEL));
+
+    const crDm = buildWelcomeSetupDmPayload({
+      appName: 'calendar-reminder-bot',
+      serviceAccountEmail: 'bot@project.iam.gserviceaccount.com',
+    });
+    const crText = JSON.stringify(crDm);
+    assert(crText.includes('bot@project.iam.gserviceaccount.com'));
+    assert(crText.includes('通知先チャンネル'));
+    assert(crText.includes('/cr-email'));
+    assert(crText.includes(ACTION_OPEN_SETTINGS));
+    assert(crText.includes(ACTION_OPEN_REMINDER_CHANNEL));
+
+    const otherDm = buildWelcomeSetupDmPayload({
+      appName: 'other-bot',
+      serviceAccountEmail: 'YOUR_SERVICE_ACCOUNT_EMAIL',
+    });
+    const otherText = JSON.stringify(otherDm);
+    assert(otherText.includes('GOOGLE_SERVICE_ACCOUNT_EMAIL が未設定です'));
+    assert(otherText.includes(ACTION_OPEN_SETTINGS));
+  });
+
+  it('should respond ephemerally with service account email on slash command and isolate errors', async () => {
+    // 1. message-calendar-bot の /mc-email 正常系
+    const mcApp = createMockApp();
+    const mcAck = mock.fn(async () => {});
+    registerSetupUiListeners(
+      mcApp,
+      {
+        appName: 'message-calendar-bot',
+        includeReminderOptions: false,
+        includeSharedCalendars: true,
+        serviceAccountCommand: '/mc-email',
+      },
+      { env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@project.iam.gserviceaccount.com' } },
+    );
+
+    const mcHandler = mcApp.handlers.commands.get('/mc-email');
+    assert.ok(mcHandler);
+    await mcHandler({ ack: mcAck, logger: fakeLogger });
+
+    assert.strictEqual(mcAck.mock.callCount(), 1);
+    const mcResponse = mcAck.mock.calls[0].arguments[0];
+    assert.strictEqual(mcResponse.response_type, 'ephemeral');
+    assert(mcResponse.text.includes('sa@project.iam.gserviceaccount.com'));
+    assert(JSON.stringify(mcResponse.blocks).includes('sa@project.iam.gserviceaccount.com'));
+    assert(JSON.stringify(mcResponse.blocks).includes('予定の変更'));
+
+    // 2. calendar-reminder-bot の /cr-email（環境変数未設定時）
+    const crApp = createMockApp();
+    const crAck = mock.fn(async () => {});
+    registerSetupUiListeners(
+      crApp,
+      {
+        appName: 'calendar-reminder-bot',
+        includeReminderOptions: true,
+        includeSharedCalendars: true,
+        serviceAccountCommand: '/cr-email',
+      },
+      { env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: 'YOUR_SERVICE_ACCOUNT_EMAIL' } },
+    );
+
+    const crHandler = crApp.handlers.commands.get('/cr-email');
+    assert.ok(crHandler);
+    await crHandler({ ack: crAck, logger: fakeLogger });
+
+    assert.strictEqual(crAck.mock.callCount(), 1);
+    const crResponse = crAck.mock.calls[0].arguments[0];
+    assert.strictEqual(crResponse.response_type, 'ephemeral');
+    assert(crResponse.text.includes('未設定'));
+
+    // 3. buildServiceAccountEmailResponse の calendar-reminder-bot 向け権限案内確認
+    const crValidRes = buildServiceAccountEmailResponse({
+      appName: 'calendar-reminder-bot',
+      serviceAccountEmail: 'sa@project.iam.gserviceaccount.com',
+    });
+    assert(JSON.stringify(crValidRes.blocks).includes('予定の表示（すべての予定の詳細）'));
+
+    // 4. 異常系: ack が例外をスローしてもクラッシュせず logger.error が呼ばれる
+    const ackError = new Error('ack failed');
+    const failingAck = mock.fn(async () => {
+      throw ackError;
+    });
+    await mcHandler({ ack: failingAck, logger: fakeLogger });
+    assert.strictEqual(fakeLogger.error.mock.callCount(), 1);
+    assert.strictEqual(fakeLogger.error.mock.calls[0].arguments[0], ackError);
   });
 });

@@ -7,6 +7,7 @@ export const registerListeners = (app) => {
     appName: 'calendar-reminder-bot',
     includeReminderOptions: true,
     includeSharedCalendars: true,
+    serviceAccountCommand: '/cr-email',
   });
   messages.register(app);
 };

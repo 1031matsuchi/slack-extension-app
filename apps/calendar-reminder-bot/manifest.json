@@ -10,17 +10,24 @@
   "features": {
     "app_home": {
       "home_tab_enabled": true,
-      "messages_tab_enabled": false,
+      "messages_tab_enabled": true,
       "messages_tab_read_only_enabled": true
     },
     "bot_user": {
       "display_name": "calendar-reminder-bot",
       "always_online": true
-    }
+    },
+    "slash_commands": [
+      {
+        "command": "/cr-email",
+        "description": "Googleカレンダー共有用のサービスアカウントメールアドレスを表示します",
+        "should_escape": false
+      }
+    ]
   },
   "oauth_config": {
     "scopes": {
-      "bot": ["chat:write"]
+      "bot": ["chat:write", "commands"]
     }
   },
   "settings": {

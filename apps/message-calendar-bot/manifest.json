@@ -16,11 +16,26 @@
     "bot_user": {
       "display_name": "message-calendar-bot",
       "always_online": true
-    }
+    },
+    "slash_commands": [
+      {
+        "command": "/mc-email",
+        "description": "Googleカレンダー共有用のサービスアカウントメールアドレスを表示します",
+        "should_escape": false
+      }
+    ]
   },
   "oauth_config": {
     "scopes": {
-      "bot": ["channels:history", "groups:history", "reactions:read", "reactions:write", "chat:write", "users:read"]
+      "bot": [
+        "channels:history",
+        "groups:history",
+        "reactions:read",
+        "reactions:write",
+        "chat:write",
+        "users:read",
+        "commands"
+      ]
     }
   },
   "settings": {
