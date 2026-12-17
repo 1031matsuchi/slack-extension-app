@@ -29,43 +29,70 @@ function doGet() {
 }
 
 /**
- * 実行アカウントがアクセス可能な Google カレンダー一覧を返却する
- * 画面側（aa.html）の登録直前モーダル内プルダウンの選択肢を作るために使用します。
+ * アクセス中のユーザー（URL を開いている人）が操作可能な Google カレンダー一覧を返却する
+ * appsscript.json の executeAs: "USER_ACCESSING" により、実行者自身のカレンダー一覧が取得されます。
  *
- * @returns {{ success: boolean, message: string, calendars: Array<{ id: string, name: string, isPrimary: boolean }> }}
+ * @returns {{ success: boolean, message: string, accountLabel: string, calendars: Array<{ id: string, name: string, isPrimary: boolean }> }}
  */
 function getAvailableCalendars() {
   try {
-    // 自分のマイカレンダーと、共有されている校内カレンダーをすべて取得する
+    // URL を開いているユーザー自身のマイカレンダーと、共有・サブカレンダーを取得する
     const allCalendars = CalendarApp.getAllCalendars() || [];
-    const calendars = allCalendars.map(function (cal) {
-      // isMyPrimaryCalendar() が true なら自分のメインカレンダー、false なら共有やサブカレンダー
-      const isPrimary = typeof cal.isMyPrimaryCalendar === 'function' ? cal.isMyPrimaryCalendar() : false;
-      return {
-        id: cal.getId(),
-        name: cal.getName() || cal.getId(),
-        isPrimary: isPrimary
-      };
-    });
+    const calendars = [];
+    let primaryAccountId = '';
 
-    // 本システムは「校内共有カレンダー」への登録がメインのため、共有カレンダー（isPrimary: false）を先に並べる
+    for (let i = 0; i < allCalendars.length; i++) {
+      const cal = allCalendars[i];
+      const calId = cal.getId();
+
+      // Google 既定の読み取り専用カレンダー（日本の祝日・誕生日など）は登録不可のため一覧から除外する
+      if (
+        calId &&
+        (calId.endsWith('#holiday@group.v.calendar.google.com') ||
+          calId.endsWith('#contacts@group.v.calendar.google.com'))
+      ) {
+        continue;
+      }
+
+      // isMyPrimaryCalendar() が true ならアクセス中ユーザー本人のメインカレンダー
+      const isPrimary = typeof cal.isMyPrimaryCalendar === 'function' ? cal.isMyPrimaryCalendar() : false;
+      if (isPrimary && !primaryAccountId) {
+        primaryAccountId = calId;
+      }
+
+      calendars.push({
+        id: calId,
+        name: cal.getName() || calId,
+        isPrimary: isPrimary
+      });
+    }
+
+    // 自分自身のカレンダー（isPrimary: true）を先頭に並べ、その後ろにサブ・共有カレンダーを名前順で並べる
     calendars.sort(function (a, b) {
       if (a.isPrimary !== b.isPrimary) {
-        return a.isPrimary ? 1 : -1;
+        return a.isPrimary ? -1 : 1;
       }
       // 同じグループ内は五十音・アルファベット順（日本語ロケール）でソート
       return a.name.localeCompare(b.name, 'ja');
     });
 
+    // どのアカウントのカレンダーを表示しているか画面側で確認できるようラベルを返す
+    let accountLabel = primaryAccountId;
+    if (!accountLabel && typeof Session !== 'undefined' && typeof Session.getActiveUser === 'function') {
+      accountLabel = Session.getActiveUser().getEmail() || '';
+    }
+
     return {
       success: true,
       message: `カレンダーを ${calendars.length} 件取得しました。`,
+      accountLabel: accountLabel,
       calendars: calendars
     };
   } catch (error) {
     return {
       success: false,
       message: 'カレンダー一覧の取得に失敗しました: ' + error.message,
+      accountLabel: '',
       calendars: []
     };
   }
@@ -211,8 +238,6 @@ function importCalendarEvents(payload) {
       const checkMessage = buildDuplicateCheckMessage(
         duplicates,
         checkResult.uniqueEvents.length,
-        true,
-        true,
         Boolean(calendar)
       );
       return {
@@ -239,13 +264,46 @@ function importCalendarEvents(payload) {
       };
     }
 
-    // 7. Google カレンダーへの一括登録実行
-    // skipDuplicates が true なら重複を除いた uniqueEvents のみ登録し、false なら重複も含めてすべて登録する
-    const eventsToRegister = skipDuplicates ? checkResult.uniqueEvents : validEvents;
-    const skippedCount = skipDuplicates ? duplicates.length : 0;
-
+    // 7. Google カレンダーへの一括登録実行（二重登録を防ぐため、重複予定は絶対に登録しない）
     const registeredEvents = [];
     const errors = invalidErrors.slice();
+
+    // 重複予定をエラー配列へ追加する共通整形
+    const duplicateErrors = duplicates.map(function (dup) {
+      return {
+        title: dup.title,
+        reason: '重複エラー: ' + dup.reason
+      };
+    });
+
+    // skipDuplicates が false（厳格モード）かつ重複がある場合は、1件も登録せずエラーで即座に中止する
+    if (!skipDuplicates && duplicates.length > 0) {
+      const abortErrors = errors.concat(duplicateErrors);
+      return {
+        success: false,
+        checkedOnly: false,
+        hasDuplicates: true,
+        message: `重複エラー: すでに登録済み、またはデータ内で重複している予定が ${duplicates.length} 件あるため登録を中止しました（二重登録防止のため 1 件も登録していません）。`,
+        csvText: csvText,
+        extractedEvents: serializableEvents,
+        duplicates: duplicates,
+        summary: {
+          total: rawEvents.length,
+          newCount: checkResult.uniqueEvents.length,
+          duplicateCount: duplicates.length,
+          successCount: 0,
+          skippedCount: duplicates.length,
+          failedCount: abortErrors.length
+        },
+        registeredEvents: [],
+        errors: abortErrors
+      };
+    }
+
+    // 重複のない uniqueEvents のみを登録対象にする
+    const eventsToRegister = checkResult.uniqueEvents;
+    const skippedCount = duplicates.length;
+    let insertFailureCount = 0;
 
     // 1件の登録失敗で他の予定の登録まで止まらないよう、1件ごとに try...catch で隔離する
     // また GAS の「短時間にサービス calendar を実行した回数が多すぎます」を防ぐため、200ms 間隔＋自動リトライを行う
@@ -262,6 +320,7 @@ function importCalendarEvents(payload) {
           startDate: item.startYmd
         });
       } catch (insertErr) {
+        insertFailureCount++;
         errors.push({
           title: item.title,
           reason: insertErr.message
@@ -269,16 +328,23 @@ function importCalendarEvents(payload) {
       }
     }
 
-    const sourceLabel = fileName || '入力データ';
-    const baseSuccessMsg =
-      errors.length === 0
-        ? `予定の登録が完了しました（対象: ${sourceLabel} / 新規登録: ${registeredEvents.length} 件）。`
-        : `一部の予定登録に失敗しました（登録成功: ${registeredEvents.length} 件 / 失敗: ${errors.length} 件）。重複スキップが ON のまま再度「登録を実行する」を押すと未登録分だけ登録できます。`;
+    // 重複していた予定もエラー一覧へ加え、画面側で赤色のエラーバナーとして必ず気付けるようにする
+    for (let d = 0; d < duplicateErrors.length; d++) {
+      errors.push(duplicateErrors[d]);
+    }
 
-    const finalMessage =
-      duplicates.length > 0 && errors.length === 0
-        ? baseSuccessMsg + ' ' + buildDuplicateCheckMessage(duplicates, registeredEvents.length, false, skipDuplicates)
-        : baseSuccessMsg;
+    const sourceLabel = fileName || '入力データ';
+    let finalMessage = '';
+    if (errors.length === 0) {
+      finalMessage = `予定の登録が完了しました（対象: ${sourceLabel} / 新規登録: ${registeredEvents.length} 件）。`;
+    } else if (duplicates.length > 0 && insertFailureCount === 0 && invalidErrors.length === 0) {
+      finalMessage =
+        registeredEvents.length > 0
+          ? `重複エラー: 重複していた ${duplicates.length} 件は二重登録防止のため登録しませんでした（重複以外の予定は ${registeredEvents.length} 件登録しました）。`
+          : `重複エラー: 対象の予定はすべてすでに登録済みまたは重複しているため登録できませんでした（重複: ${duplicates.length} 件）。`;
+    } else {
+      finalMessage = `一部の予定登録に失敗しました（登録成功: ${registeredEvents.length} 件 / 失敗・重複エラー: ${errors.length} 件）。重複スキップが ON のまま再度「登録を実行する」を押すと未登録分だけ登録できます。`;
+    }
 
     return {
       success: errors.length === 0,
@@ -450,9 +516,10 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
   // ステップ2: カレンダーが選択されている場合、対象期間の既存予定を1回で取得し「日付||タイトル」の検索マップを作る
   const existingKeys = {};
   if (calendar && minStart && maxEnd && typeof calendar.getEvents === 'function') {
-    // getEvents(start, end) の終了日時もその日の 00:00 未満になるため、最終日の翌日 00:00 を指定して取り漏れを防ぐ
-    const maxEndExclusive = new Date(maxEnd.getFullYear(), maxEnd.getMonth(), maxEnd.getDate() + 1);
-    const existingEvents = calendar.getEvents(minStart, maxEndExclusive) || [];
+    // カレンダー側のタイムゾーン差で境界日の既存予定を取り漏らさないよう、前後1日ずつ広げて取得する
+    const fetchStart = new Date(minStart.getFullYear(), minStart.getMonth(), minStart.getDate() - 1);
+    const maxEndExclusive = new Date(maxEnd.getFullYear(), maxEnd.getMonth(), maxEnd.getDate() + 2);
+    const existingEvents = calendar.getEvents(fetchStart, maxEndExclusive) || [];
 
     for (let j = 0; j < existingEvents.length; j++) {
       const calEv = existingEvents[j];
@@ -473,7 +540,9 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
       if (!evStart) continue;
 
       const dayCursor = new Date(evStart.getFullYear(), evStart.getMonth(), evStart.getDate());
-      const endLimit = evEnd ? evEnd.getTime() : dayCursor.getTime() + 1;
+      const normalizedEnd =
+        isAllDay && evEnd ? new Date(evEnd.getFullYear(), evEnd.getMonth(), evEnd.getDate()) : evEnd;
+      const endLimit = normalizedEnd ? normalizedEnd.getTime() : dayCursor.getTime() + 1;
 
       // 複数日にまたがる既存予定も各日すべてを検索キーに登録する（無限ループ防止のため最大 366 日で打ち切り）
       for (let d = 0; d < 366; d++) {
@@ -538,18 +607,15 @@ function checkDuplicatesAgainstCalendar(calendar, rawEvents) {
 }
 
 /**
- * 重複チェック結果の分かりやすい通知メッセージを組み立てる
+ * 確認モーダル／解析結果用の重複チェック通知メッセージを組み立てる
  *
  * @param {Array<Object>} duplicates - 検出された重複リスト
- * @param {number} targetCount - 新規登録対象（または登録完了）件数
- * @param {boolean} checkedOnly - チェックのみ実行か
- * @param {boolean} [skipped=true] - 重複をスキップしたか
- * @param {boolean} [hasCalendar=true] - カレンダーが選択済みか
+ * @param {number} targetCount - 新規登録対象件数
+ * @param {boolean} hasCalendar - カレンダーが選択済みか
  * @returns {string} 画面表示用メッセージ
  */
-function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skipped, hasCalendar) {
+function buildDuplicateCheckMessage(duplicates, targetCount, hasCalendar) {
   if (duplicates.length === 0) {
-    if (!checkedOnly) return '';
     return hasCalendar === false
       ? `✅ 解析完了: ${targetCount} 件の予定を抽出しました（ファイル内重複なし）。内容を確認後「Googleカレンダーへ一括登録」で登録先を選んでください。`
       : `✅ 重複チェック完了: 選択したカレンダーに重複する予定はありませんでした（全 ${targetCount} 件を登録できます）。`;
@@ -562,24 +628,19 @@ function buildDuplicateCheckMessage(duplicates, targetCount, checkedOnly, skippe
   const suffix = duplicates.length > 3 ? ` ほか ${duplicates.length - 3} 件` : '';
   const listText = previewItems.join(', ') + suffix;
 
-  if (checkedOnly) {
-    return `⚠️ 重複チェック結果: 重複している予定が ${duplicates.length} 件見つかりました（${listText}）。重複を除いた新規予定は ${targetCount} 件です。`;
-  }
-  if (skipped !== false) {
-    return `⚠️ 重複していた ${duplicates.length} 件は登録をスキップしました（${listText}）。`;
-  }
-  return `⚠️ 重複していた ${duplicates.length} 件も含めて登録しました（${listText}）。`;
+  return `⚠️ 重複チェック結果: 重複している予定が ${duplicates.length} 件見つかりました（${listText}）。重複を除いた新規予定は ${targetCount} 件です。`;
 }
 
 /**
- * タイトルの表記揺れ（全角半角スペースや英字の大文字小文字）を吸収して比較用に正規化する
- * 例: "PTA　総会 " と "pta 総会" を同じ予定として判定できるようにする
+ * タイトルの表記揺れ（全角半角・空白・英字の大文字小文字）を吸収して比較用に正規化する
+ * 例: "PTA　総会（１）" と "pta 総会(1)" を同じ予定として判定できるようにする
  *
  * @param {string} title - 予定タイトル
  * @returns {string} 正規化後のタイトル
  */
 function normalizeEventTitle(title) {
   return String(title || '')
+    .normalize('NFKC')
     .replace(/\u3000/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -608,13 +669,17 @@ function enumerateSpanYmd(startObj, endObj) {
 }
 
 /**
- * Date オブジェクトを日本時間（Asia/Tokyo）基準の "YYYY-MM-DD" 文字列に整形する
+ * Date オブジェクトをローカル暦日基準の "YYYY-MM-DD" 文字列に整形する
+ * （parseYmdDate の new Date(y, m - 1, d) と同じ基準で揃えることで時差ズレを防ぎます）
  *
  * @param {Date} dateObj - 対象の日付
  * @returns {string} YYYY-MM-DD 形式の文字列
  */
 function formatYmd(dateObj) {
-  return Utilities.formatDate(dateObj, 'Asia/Tokyo', 'yyyy-MM-dd');
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 /**
