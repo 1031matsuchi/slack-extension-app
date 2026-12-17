@@ -66,7 +66,7 @@
       </div>
 
       <!-- 予定検索欄（通常予定も含めた全件から探してすぐ削除・編集できるようにする） -->
-      <div id="searchBarContainer" class="mb-3 flex items-center gap-2">
+      <div class="mb-3 flex items-center gap-2">
         <input type="text" id="eventSearchInput" oninput="renderTable()" placeholder="予定名・日付・備考で検索（例: 夏休み、休館）"
           class="w-full px-3.5 py-2 border border-neutral-300 focus:border-[#191A23] rounded-xl text-sm bg-white">
         <button id="clearSearchBtn" type="button" onclick="clearSearch()"
@@ -121,7 +121,8 @@
   <!-- 登録直前モーダル（カレンダー選択 ＆ 重複最終確認） -->
   <div id="confirmModal" class="hidden fixed inset-0 bg-[#191A23]/50 flex items-center justify-center p-4 z-50">
     <div class="bg-white rounded-3xl border border-[#191A23] max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
-      <h3 class="text-lg font-bold text-[#191A23] mb-4">登録先カレンダーの選択</h3>
+      <h3 class="text-lg font-bold text-[#191A23] mb-1">登録先カレンダーの選択</h3>
+      <p id="activeCalendarAccount" class="hidden text-xs text-neutral-600 mb-4"></p>
 
       <!-- カレンダー選択 -->
       <div class="mb-4">
@@ -149,7 +150,7 @@
 
       <label class="flex items-center gap-2 text-sm text-[#191A23] mb-6 cursor-pointer">
         <input type="checkbox" id="skipDuplicatesCheckbox" checked class="rounded accent-[#191A23]">
-        <span>重複する予定はスキップして登録する（推奨）</span>
+        <span>重複予定をエラーとして除外し、新規のみ登録する（OFF 時は重複があれば登録全体を中止）</span>
       </label>
 
       <div class="flex justify-end gap-3">
@@ -662,7 +663,17 @@
         manualOpt.textContent = '（カレンダー ID を直接入力する）';
         select.appendChild(manualOpt);
 
-        // 先頭のカレンダーを初期選択状態にする（code.gs 側で共有カレンダーが先頭に来るよう並び替え済み）
+        // 取得できたアカウント情報（アクセス中ユーザー自身のアカウント）をモーダル上部に表示する
+        const accountEl = document.getElementById('activeCalendarAccount');
+        if (res.accountLabel) {
+          accountEl.textContent = `表示中のアカウント: ${res.accountLabel}`;
+          accountEl.classList.remove('hidden');
+        } else {
+          accountEl.textContent = '';
+          accountEl.classList.add('hidden');
+        }
+
+        // 先頭のカレンダーを初期選択状態にする（code.gs 側で自分自身のマイカレンダーが先頭に来るよう並び替え済み）
         if ((res.calendars || []).length > 0) {
           select.value = res.calendars[0].id;
         }
@@ -705,16 +716,10 @@
           if (!res) return setModalCheckState('重複確認の結果を取得できませんでした。', 'error', [], false);
 
           // カレンダー側で見つかった重複を裏のテーブル（eventsData）にも同期して再描画する
-          if (Array.isArray(res.extractedEvents) && res.extractedEvents.length === eventsData.length) {
-            res.extractedEvents.forEach((ev, idx) => {
-              eventsData[idx].isDuplicate = Boolean(ev.isDuplicate);
-              eventsData[idx].duplicateReason = ev.isDuplicate ? ev.note || '重複あり' : '';
-            });
-            renderTable();
-          }
+          syncDuplicateFlags(res);
 
           const details = buildDetailMessages(res);
-          const type = !res.success ? 'error' : res.hasDuplicates || details.length > 0 ? 'warn' : 'success';
+          const type = !res.success || res.hasDuplicates ? 'error' : details.length > 0 ? 'warn' : 'success';
           setModalCheckState(res.message || `合計 ${eventsData.length} 件を登録します。`, type, details, false);
         },
         () => {
@@ -744,6 +749,10 @@
         },
         (res) => {
           if (!res) return showBanner('サーバーから応答がありませんでした。', 'error');
+
+          // 重複エラー等で登録が止まった場合も、画面上のテーブルへ重複フラグを同期して黄枠表示する
+          syncDuplicateFlags(res);
+
           const details = (res.errors || []).map((err) => `${err.title || 'エラー'}: ${err.reason}`);
           showBanner(res.message || '登録が完了しました。', !res.success ? 'error' : res.hasDuplicates ? 'warn' : 'success', details);
 
@@ -807,6 +816,15 @@
       return details;
     }
 
+    // サーバーのチェック結果に含まれる重複フラグをテーブル表示用データ（eventsData）へ同期して再描画する
+    function syncDuplicateFlags(res) {
+      if (!Array.isArray(res.extractedEvents) || res.extractedEvents.length !== eventsData.length) return;
+      res.extractedEvents.forEach((ev, idx) => {
+        eventsData[idx].isDuplicate = Boolean(ev.isDuplicate);
+        eventsData[idx].duplicateReason = ev.isDuplicate ? ev.note || '重複あり' : '';
+      });
+      renderTable();
+    }
 
     // 登録完了後にテーブル・入力ファイル・検索欄・内部データ（eventsData）を空にして初期画面へ戻す関数
     function resetToInitialScreen() {
