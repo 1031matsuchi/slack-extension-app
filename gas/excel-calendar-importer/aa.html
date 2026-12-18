@@ -10,26 +10,62 @@
 </head>
 
 <body class="bg-[#F3F3F3] text-[#191A23] p-4 md:p-10 min-h-screen">
-  <div class="max-w-4xl mx-auto bg-white rounded-3xl border border-[#191A23] p-6 md:p-8">
+
+  <!-- 簡易パスコード認証モーダル（初期表示） -->
+  <div id="passcodeModal" class="fixed inset-0 bg-[#191A23]/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+    <div class="bg-white rounded-3xl border border-[#191A23] max-w-sm w-full p-6 text-center shadow-2xl">
+      <div class="w-12 h-12 bg-[#2E7D32]/10 text-[#2E7D32] border border-[#2E7D32]/30 rounded-full flex items-center justify-center mx-auto mb-3 text-xl">
+        🔒
+      </div>
+      <h2 class="text-lg font-bold text-[#191A23] mb-1">アクセス認証</h2>
+      <p class="text-xs text-neutral-600 mb-4">
+        利用するにはパスコードを入力してください<br>
+        （初期パスコード: <span class="font-mono font-bold text-[#191A23]">0000</span>）
+      </p>
+
+      <form onsubmit="verifyPasscode(event)" class="space-y-3">
+        <input type="password" id="passcodeInput" maxlength="8" placeholder="パスコードを入力" autofocus
+          class="w-full text-center tracking-widest text-lg font-mono border border-neutral-300 focus:border-[#191A23] focus:outline-none rounded-xl px-4 py-2.5 bg-white">
+        <p id="passcodeError" class="hidden text-xs text-rose-600 font-medium">パスコードが正しくありません</p>
+        <button type="submit"
+          class="w-full py-2.5 bg-[#2E7D32] hover:bg-[#256628] text-white font-semibold rounded-xl transition-colors text-sm">
+          ロックを解除
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- メインコンテンツ（認証後に操作可能） -->
+  <div id="mainContainer"
+    class="max-w-4xl mx-auto bg-white rounded-3xl border border-[#191A23] p-6 md:p-8 blur-sm pointer-events-none select-none transition-all duration-300">
 
     <!-- ヘッダー -->
-    <header class="mb-6 pb-4 border-b border-neutral-200">
-      <h1 class="text-xl md:text-2xl font-bold tracking-tight">
-        <span class="inline-block bg-[#2E7D32] text-white px-3 py-1 rounded-lg">行事予定カレンダー自動登録</span>
-      </h1>
-      <p class="text-sm text-neutral-600 mt-2">Excel / CSV / PDF / 画像から予定を読み込み、カレンダーへ一括登録します。</p>
+    <header class="mb-6 pb-4 border-b border-neutral-200 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+      <div>
+        <h1 class="text-xl md:text-2xl font-bold tracking-tight">
+          <span class="inline-block bg-[#2E7D32] text-white px-3 py-1 rounded-lg">行事予定カレンダー自動登録</span>
+        </h1>
+        <p class="text-sm text-neutral-600 mt-2">Excel / CSV / PDF / 画像 / Word などあらゆる形式から予定を読み込み、カレンダーへ一括登録します（複数ファイル・ドラッグ＆ドロップ対応）。</p>
+      </div>
+      <button type="button" onclick="lockApp()"
+        class="self-start px-3 py-1.5 border border-[#191A23] bg-white hover:bg-[#F3F3F3] text-[#191A23] rounded-xl text-xs font-semibold shrink-0">
+        🔒 ロック
+      </button>
     </header>
 
     <!-- ファイルアップロード -->
     <section class="mb-6">
-      <div class="bg-[#F3F3F3] rounded-2xl p-3 flex flex-col sm:flex-row items-center gap-3 border border-neutral-200">
-        <input type="file" id="fileInput" accept=".xlsx,.xls,.ods,.csv,.tsv,.txt,.pdf,image/*"
+      <div id="dropZone"
+        class="bg-[#F3F3F3] rounded-2xl p-3 flex flex-col sm:flex-row items-center gap-3 border border-neutral-200 transition-colors">
+        <input type="file" id="fileInput" multiple
+          accept=".xlsx,.xlsm,.xls,.ods,.csv,.tsv,.txt,.md,.log,.pdf,.docx,.doc,.pptx,.html,.htm,.ics,.ical,.xml,.json,image/*"
           class="block w-full text-sm text-neutral-600 bg-white file:mr-3 file:py-1.5 file:px-3.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#191A23] file:text-white border border-neutral-300 rounded-xl p-1.5 cursor-pointer">
         <button id="analyzeBtn" onclick="analyzeFile()"
           class="w-full sm:w-auto px-6 py-2.5 bg-[#191A23] hover:bg-neutral-800 disabled:opacity-40 text-white text-sm font-medium rounded-xl shrink-0">
           読み込みを実行
         </button>
       </div>
+      <p id="selectedFilesHint" class="hidden text-xs text-neutral-600 mt-1.5 px-1"></p>
     </section>
 
     <!-- メッセージ表示 -->
@@ -192,24 +228,48 @@
     // 定数・状態変数の定義
     // =========================================================================
 
-    // アップロードできるファイルサイズの上限（5MB = 5 × 1024 × 1024 バイト）
-    // GAS や Gemini API へ Base64 文字列で安全に送れるサイズに制限しています
-    const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+    // 画面アクセス用の簡易パスコード（初期値）
+    const PASSCODE = '0000';
+
+    // 非画像ファイル（PDF / Excel / 文書等）の最大サイズ（12MB）
+    const MAX_FILE_SIZE_BYTES = 12 * 1024 * 1024;
+    // 画像ファイルはサイズ超過時のみ自動圧縮できるため 30MB まで受け付けます
+    const MAX_IMAGE_FILE_SIZE_BYTES = 30 * 1024 * 1024;
+    const SHEETJS_CDN_URL = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
 
     // 拡張子と MIME タイプ（ファイル形式名）の対応表
     // Windows 等のブラウザでは .xlsx の file.type が空になることがあるため、拡張子から補完します
     const MIME_TYPES = {
       xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      xlsm: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       xls: 'application/vnd.ms-excel',
       ods: 'application/vnd.oasis.opendocument.spreadsheet',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      doc: 'application/msword',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       csv: 'text/csv',
       tsv: 'text/plain',
       txt: 'text/plain',
+      md: 'text/plain',
+      log: 'text/plain',
+      ics: 'text/calendar',
+      ical: 'text/calendar',
+      html: 'text/html',
+      htm: 'text/html',
+      xml: 'application/xml',
+      json: 'application/json',
       pdf: 'application/pdf',
       png: 'image/png',
       jpg: 'image/jpeg',
       jpeg: 'image/jpeg',
-      webp: 'image/webp'
+      webp: 'image/webp',
+      gif: 'image/gif',
+      bmp: 'image/bmp',
+      heic: 'image/heic',
+      heif: 'image/heif',
+      tif: 'image/tiff',
+      tiff: 'image/tiff',
+      svg: 'image/svg+xml'
     };
 
     // 上部バナーやモーダル内ボックスで共通利用する Tailwind CSS の配色クラス（白・黒・緑基調）
@@ -223,6 +283,13 @@
     // 画面全体で保持する予定データの配列
     let eventsData = [];
 
+    // 選択またはドラッグ＆ドロップされたファイルの配列と代表名
+    let selectedInputFiles = [];
+    let lastSourceFileLabel = '';
+
+    // SheetJS 動的ロードの進行中 Promise（二重読み込み防止）
+    let sheetJsLoadPromise = null;
+
     // 登録先カレンダー一覧をすでにサーバーから取得済みかどうかを覚えるフラグ
     // 毎回 API を呼ばなくて済むように、一度取得したら true にします
     let calendarsLoaded = false;
@@ -235,15 +302,102 @@
     let pendingDeleteIndices = [];
 
     // =========================================================================
+    // 0. 簡易パスコード認証（画面ロック／ロック解除）
+    // =========================================================================
+
+    // パスコード入力フォーム送信時に認証を行い、一致すればメイン画面のロックを解除する関数
+    function verifyPasscode(event) {
+      if (event && typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      const inputEl = document.getElementById('passcodeInput');
+      const errorEl = document.getElementById('passcodeError');
+      const mainEl = document.getElementById('mainContainer');
+      const modalEl = document.getElementById('passcodeModal');
+
+      if (inputEl && inputEl.value === PASSCODE) {
+        if (errorEl) errorEl.classList.add('hidden');
+        if (modalEl) modalEl.classList.add('hidden');
+        if (mainEl) mainEl.classList.remove('blur-sm', 'pointer-events-none', 'select-none');
+      } else {
+        if (errorEl) errorEl.classList.remove('hidden');
+        if (inputEl) {
+          inputEl.value = '';
+          if (typeof inputEl.focus === 'function') inputEl.focus();
+        }
+      }
+    }
+
+    // ヘッダーの「🔒 ロック」ボタンが押されたとき、入力状態を保ったまま画面を再びロックする関数
+    function lockApp() {
+      const inputEl = document.getElementById('passcodeInput');
+      const errorEl = document.getElementById('passcodeError');
+      const mainEl = document.getElementById('mainContainer');
+      const modalEl = document.getElementById('passcodeModal');
+
+      if (inputEl) inputEl.value = '';
+      if (errorEl) errorEl.classList.add('hidden');
+      if (modalEl) modalEl.classList.remove('hidden');
+      if (mainEl) mainEl.classList.add('blur-sm', 'pointer-events-none', 'select-none');
+      if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+    }
+
+    // ファイル選択欄とドラッグ＆ドロップのイベントを初期化する
+    (function initFileUploadHandlers() {
+      const fileInput = document.getElementById('fileInput');
+      const dropZone = document.getElementById('dropZone');
+      if (fileInput) {
+        fileInput.addEventListener('change', () => {
+          setSelectedFiles(Array.from(fileInput.files || []));
+        });
+      }
+      if (dropZone) {
+        dropZone.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          dropZone.classList.add('border-[#2E7D32]', 'bg-[#2E7D32]/10');
+        });
+        dropZone.addEventListener('dragleave', () => {
+          dropZone.classList.remove('border-[#2E7D32]', 'bg-[#2E7D32]/10');
+        });
+        dropZone.addEventListener('drop', (e) => {
+          e.preventDefault();
+          dropZone.classList.remove('border-[#2E7D32]', 'bg-[#2E7D32]/10');
+          const dropped = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+          if (dropped.length > 0) {
+            setSelectedFiles(dropped);
+          }
+        });
+      }
+    })();
+
+    // 選択されたファイル一覧を保持し、ファイル名ヒントを更新する関数
+    function setSelectedFiles(files) {
+      selectedInputFiles = Array.isArray(files) ? files : [];
+      const hintEl = document.getElementById('selectedFilesHint');
+      if (!hintEl) return;
+      if (selectedInputFiles.length === 0) {
+        hintEl.textContent = '';
+        hintEl.classList.add('hidden');
+        return;
+      }
+      hintEl.textContent =
+        selectedInputFiles.length === 1
+          ? `選択中: ${selectedInputFiles[0].name}`
+          : `選択中: ${selectedInputFiles.length} 件（${selectedInputFiles.map((f) => f.name).join(' / ')}）`;
+      hintEl.classList.remove('hidden');
+    }
+
+    // =========================================================================
     // 1. ファイル選択 〜 AI 解析実行
     // =========================================================================
 
-    // 「解析を実行」ボタンが押されたときに動く関数
+    // 「読み込みを実行」ボタンが押されたときに動く関数
     async function analyzeFile() {
-      // ファイル選択欄（<input type="file" id="fileInput">）から1つ目のファイルを取り出す
-      const file = document.getElementById('fileInput').files[0];
-      if (!file) return showBanner('ファイルを選択してください。', 'error');
-      if (file.size > MAX_FILE_SIZE_BYTES) return showBanner('ファイルサイズは 5MB 以下にしてください。', 'error');
+      const files =
+        selectedInputFiles.length > 0
+          ? selectedInputFiles
+          : Array.from(document.getElementById('fileInput').files || []);
+      if (files.length === 0) return showBanner('ファイルを選択してください。', 'error');
 
       // ボタンの二重押し防止
       showBanner('', '');
@@ -251,22 +405,54 @@
       document.getElementById('resultSection').classList.add('hidden');
 
       try {
-        // ファイルをそのままの文字データ（Base64）に変換する（ブラウザ側で Excel を分解すると文字化けするため）
-        const fileData = await readFileAsBase64(file);
+        lastSourceFileLabel = files.map((f) => f.name).join(', ');
+        const payloads = [];
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const isImg = isImageFile(file);
+          const limit = isImg ? MAX_IMAGE_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES;
+          if (file.size > limit) {
+            throw new Error(
+              `${file.name} のファイルサイズが大きすぎます（上限: ${Math.round(limit / (1024 * 1024))}MB）。`
+            );
+          }
+          payloads.push(await preparePayloadForFile(file));
+        }
 
-        // サーバー側（code.gs）の importCalendarEvents() を呼び出す
-        // checkOnly: true にすることで「まだカレンダー登録はせず、読み込みとファイル内重複チェックだけ」を行う
-        callGasFn(
-          'importCalendarEvents',
-          {
-            fileBase64: fileData.base64,
-            mimeType: fileData.mimeType,
-            fileName: file.name,
-            checkOnly: true
-          },
-          handleAnalyzeResponse,
-          () => setLoading(false)
-        );
+        // 単一ファイル時はどの形式でもまったく同じ呼び出し・結果処理を行う
+        if (payloads.length === 1) {
+          const res = await callGasFnAsync('importCalendarEvents', payloads[0]);
+          setLoading(false);
+          return handleAnalyzeResponse(res);
+        }
+
+        // 複数ファイル選択時は同じ流れで 1 ファイルずつ順番に読み込み、結果を統合する
+        const batchResults = [];
+        const parseWarnings = [];
+        for (let t = 0; t < payloads.length; t++) {
+          setLoading(true, `読み込み中... (${t + 1} / ${payloads.length})`);
+          if (t > 0) {
+            await sleepMs(250);
+          }
+          const res = await callGasFnAsync('importCalendarEvents', payloads[t]);
+          if (!res || (!res.success && (!res.extractedEvents || res.extractedEvents.length === 0))) {
+            throw new Error((res && res.message) || '解析に失敗しました。');
+          }
+          batchResults.push(Array.isArray(res.extractedEvents) ? res.extractedEvents : []);
+          if (Array.isArray(res.errors) && res.errors.length > 0) {
+            res.errors.forEach((e) => {
+              parseWarnings.push(`${e.title || '要確認'}: ${e.reason}`);
+            });
+          }
+        }
+
+        const mergedEvents = mergeExtractedEventBatches(batchResults);
+        setLoading(false);
+        handleAnalyzeResponse({
+          success: true,
+          extractedEvents: mergedEvents,
+          errors: parseWarnings
+        });
       } catch (err) {
         setLoading(false);
         showBanner('ファイル読込エラー: ' + err.message, 'error');
@@ -299,12 +485,17 @@
       const normalCount = eventsData.length - reviewCount;
 
       // 下に確認テーブルがあるため、上部バナーでは「・」箇条書きを出さず概要メッセージだけを表示する
+      const warningDetails = Array.isArray(res.errors) ? res.errors : [];
       const summaryMessage =
         reviewCount > 0
           ? `全 ${eventsData.length} 件を抽出しました（要確認・長期・重複: ${reviewCount} 件／通常予定: ${normalCount} 件）。`
           : `全 ${eventsData.length} 件を抽出しました。長期予定・重複・エラーなどの確認対象はありません。そのまま「Googleカレンダーへ一括登録」へ進めます。`;
 
-      showBanner(summaryMessage, reviewCount > 0 ? 'warn' : 'success');
+      showBanner(
+        warningDetails.length > 0 ? `${summaryMessage}（※ 読み取りエラー ${warningDetails.length} 件あり）` : summaryMessage,
+        reviewCount > 0 || warningDetails.length > 0 ? 'warn' : 'success',
+        warningDetails.slice(0, 10)
+      );
       document.getElementById('resultSection').classList.remove('hidden');
       renderTable();
     }
@@ -732,6 +923,7 @@
     function executeRegister() {
       const calendarId = getSelectedCalendarId();
       const file = document.getElementById('fileInput').files[0];
+      const sourceFileName = lastSourceFileLabel || (file ? file.name : '');
       if (!calendarId) return setModalCheckState('登録先カレンダーを選択してください。', 'error', [], false);
 
       closeConfirmModal();
@@ -743,7 +935,7 @@
         {
           calendarId,
           events: serializeEventsForServer(),
-          fileName: file ? file.name : '',
+          fileName: sourceFileName,
           checkOnly: false,
           skipDuplicates: document.getElementById('skipDuplicatesCheckbox').checked
         },
@@ -826,11 +1018,364 @@
       renderTable();
     }
 
+    // GAS 標準の google.script.run を Promise として呼び出す非同期ラッパー（複数タイル・複数ファイルの順次処理用）
+    function callGasFnAsync(fnName, arg) {
+      return new Promise((resolve, reject) => {
+        if (typeof google === 'undefined' || !google.script || !google.script.run) {
+          return reject(new Error('GAS Web アプリ環境上で実行してください。'));
+        }
+        const runner = google.script.run
+          .withSuccessHandler((res) => resolve(res))
+          .withFailureHandler((err) => reject(new Error(err && err.message ? err.message : String(err))));
+        arg === undefined ? runner[fnName]() : runner[fnName](arg);
+      });
+    }
+
+    // 指定ミリ秒だけ非同期で待機するユーティリティ
+    function sleepMs(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    // 選択されたファイルが画像かどうかを MIME タイプまたは拡張子で判定する
+    function isImageFile(file) {
+      const mime = String((file && file.type) || '').toLowerCase();
+      if (mime.startsWith('image/')) return true;
+      const ext = ((file && file.name.split('.').pop()) || '').toLowerCase();
+      return ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif', 'tif', 'tiff', 'svg', 'avif', 'ico'].includes(ext);
+    }
+
+    // 選択されたファイルがテキスト系（CSV/TSV/TXT/HTML/ICS/XML/JSON等）かどうかを判定する
+    function isTextFile(file) {
+      const mime = String((file && file.type) || '').toLowerCase();
+      if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
+        return true;
+      }
+      const ext = ((file && file.name.split('.').pop()) || '').toLowerCase();
+      return ['csv', 'tsv', 'txt', 'md', 'log', 'ics', 'ical', 'html', 'htm', 'xml', 'json', 'yaml', 'yml', 'rtf'].includes(ext);
+    }
+
+    // 選択されたファイルがスプレッドシート系（.xlsx/.xlsm/.xls/.ods）かどうかを判定する
+    function isSpreadsheetFile(file) {
+      const ext = ((file && file.name.split('.').pop()) || '').toLowerCase();
+      return ['xlsx', 'xlsm', 'xls', 'ods'].includes(ext);
+    }
+
+    // ファイルの種類に応じて最適な 1 件のペイロードを生成する（全形式同じ 1 回の解析フローで処理）
+    async function preparePayloadForFile(file) {
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const resolvedMime = MIME_TYPES[ext] || file.type || 'application/octet-stream';
+
+      // 1. テキスト系ファイルは UTF-8 / Shift-JIS / EUC-JP を自動判別して文字化けなくテキスト化する
+      if (isTextFile(file)) {
+        const buffer = await file.arrayBuffer();
+        const decodedText = decodeArrayBufferSmart(buffer);
+        if (decodedText && decodedText.trim()) {
+          return {
+            textContent: decodedText,
+            mimeType: resolvedMime,
+            fileName: file.name,
+            checkOnly: true
+          };
+        }
+      }
+
+      // 2. Excel / ODS は SheetJS（利用可能な場合）で日付書式を保ったまま全シートを展開する
+      // ※ SheetJS が使えない環境や、シートが文字ゼロ（画像貼り付けのみ）の場合はサーバー側解析へ自動フォールバックする
+      if (isSpreadsheetFile(file)) {
+        const spreadsheetText = await tryExtractSpreadsheetWithSheetJs(file);
+        if (spreadsheetText && spreadsheetText.trim()) {
+          return {
+            textContent: spreadsheetText,
+            mimeType: resolvedMime,
+            fileName: file.name,
+            checkOnly: true
+          };
+        }
+      }
+
+      // 3. 画像ファイル：PNG/JPG/WebP 等が上限サイズ内なら分割せず元画像そのまま送信する
+      // ※ GIF / BMP / SVG 等の非対応形式や 12MB 超の大画像のみ 1 枚の PNG/JPEG に正規化して送信する
+      if (isImageFile(file)) {
+        const directSupported = ['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'].includes(
+          resolvedMime.toLowerCase()
+        );
+        if (!directSupported || file.size > MAX_FILE_SIZE_BYTES) {
+          try {
+            const img = await loadImageElementFromFile(file);
+            const width = img.naturalWidth || img.width;
+            const height = img.naturalHeight || img.height;
+            if (width && height) {
+              const preferJpeg = resolvedMime.toLowerCase() === 'image/jpeg' || file.size > MAX_FILE_SIZE_BYTES;
+              const rendered = renderCanvasRegion(img, 0, 0, width, height, Math.max(width, height), preferJpeg);
+              return {
+                fileBase64: rendered.base64,
+                mimeType: rendered.mimeType,
+                fileName: file.name,
+                checkOnly: true
+              };
+            }
+          } catch (_imgErr) {
+            // ブラウザでデコードできない画像はそのまま元データを送ってサーバー側に任せる
+          }
+        }
+      }
+
+      // 4. 拡張子不明なファイルでも中身がプレーンテキストなら文字化け防止のためテキスト化する
+      const fileBuffer = await file.arrayBuffer();
+      if (!ext || resolvedMime === 'application/octet-stream') {
+        const maybeText = tryDecodePlainTextBuffer(fileBuffer);
+        if (maybeText) {
+          return {
+            textContent: maybeText,
+            mimeType: 'text/plain',
+            fileName: file.name,
+            checkOnly: true
+          };
+        }
+      }
+
+      // 5. PDF / 画像 / Word / PowerPoint / その他は Base64 化してそのまま送信する
+      const fileData = await readFileAsBase64(file);
+      return {
+        fileBase64: fileData.base64,
+        mimeType: fileData.mimeType,
+        fileName: file.name,
+        checkOnly: true
+      };
+    }
+
+    // UTF-8 / Shift-JIS / EUC-JP / UTF-16 の文字コードを自動判別して ArrayBuffer を文字列化する
+    function decodeArrayBufferSmart(buffer) {
+      const candidates = ['utf-8', 'shift_jis', 'euc-jp', 'utf-16le', 'utf-16be'];
+      for (let i = 0; i < candidates.length; i++) {
+        try {
+          const decoder = new TextDecoder(candidates[i], { fatal: true });
+          return decoder.decode(buffer);
+        } catch (_e) {
+          // 次のエンコーディング候補を試す
+        }
+      }
+      return new TextDecoder('utf-8').decode(buffer);
+    }
+
+    // 拡張子不明ファイルの中身がバイナリではなくテキストかどうかを先頭バイトから安全判定する
+    function tryDecodePlainTextBuffer(buffer) {
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length === 0) return '';
+      // PDF (%PDF-) や ZIP (PK) のマジックバイトはバイナリとして扱う
+      if (
+        (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) ||
+        (bytes[0] === 0x50 && bytes[1] === 0x4b)
+      ) {
+        return '';
+      }
+      const sampleLen = Math.min(bytes.length, 4096);
+      let controlCount = 0;
+      for (let i = 0; i < sampleLen; i++) {
+        const b = bytes[i];
+        if (b === 0x00) return '';
+        if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) controlCount++;
+      }
+      if (controlCount / sampleLen > 0.05) return '';
+      const decoded = decodeArrayBufferSmart(buffer);
+      return decoded && decoded.trim() ? decoded : '';
+    }
+
+    // オプショナルで SheetJS を動的読み込みし、.xls / .xlsx / .ods の全シートを表テキスト化する
+    async function tryExtractSpreadsheetWithSheetJs(file) {
+      try {
+        const XLSX = await loadSheetJsSafely();
+        if (!XLSX) return '';
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+        if (!workbook || !Array.isArray(workbook.SheetNames)) return '';
+
+        const sections = [];
+        workbook.SheetNames.forEach((sheetName) => {
+          const sheet = workbook.Sheets[sheetName];
+          if (!sheet) return;
+          const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, dateNF: 'yyyy-mm-dd' });
+          const lines = [];
+          rows.forEach((row, rIdx) => {
+            if (!Array.isArray(row)) return;
+            const cells = [];
+            row.forEach((cell, cIdx) => {
+              const text = String(cell === null || cell === undefined ? '' : cell)
+                .replace(/\r?\n/g, ' / ')
+                .trim();
+              if (text) {
+                cells.push(`${XLSX.utils.encode_col(cIdx)}${rIdx + 1}:${text}`);
+              }
+            });
+            if (cells.length > 0) {
+              lines.push(`行${rIdx + 1}: ${cells.join(' | ')}`);
+            }
+          });
+          if (lines.length > 0) {
+            sections.push(`=== シート: ${sheetName} ===\n${lines.join('\n')}`);
+          }
+        });
+
+        return sections.join('\n\n');
+      } catch (_err) {
+        return '';
+      }
+    }
+
+    // SheetJS CDN を 3 秒タイムアウト付きで安全に読み込む（読めない環境でもエラーを投げず null を返す）
+    function loadSheetJsSafely() {
+      if (window.XLSX) return Promise.resolve(window.XLSX);
+      if (sheetJsLoadPromise) return sheetJsLoadPromise;
+
+      sheetJsLoadPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = SHEETJS_CDN_URL;
+        script.async = true;
+        const timer = setTimeout(() => resolve(null), 3000);
+        script.onload = () => {
+          clearTimeout(timer);
+          resolve(window.XLSX || null);
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          resolve(null);
+        };
+        document.head.appendChild(script);
+      });
+      return sheetJsLoadPromise;
+    }
+
+    // <img> 要素として画像ファイルを読み込む（デコード不可形式なら reject する）
+    function loadImageElementFromFile(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error('画像デコード非対応形式'));
+        };
+        img.src = url;
+      });
+    }
+
+    // Canvas に指定領域を描画し、文字の視認性とサイズ上限を両立した Base64 データを返す
+    function renderCanvasRegion(img, sx, sy, sw, sh, maxDim, preferJpeg) {
+      const scale = Math.min(1, maxDim / Math.max(sw, sh));
+      const outW = Math.max(1, Math.round(sw * scale));
+      const outH = Math.max(1, Math.round(sh * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      // 透過 PNG を JPEG 変換する際も黒背景にならないよう白で塗りつぶしてから描画する
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+
+      if (!preferJpeg) {
+        const pngDataUrl = canvas.toDataURL('image/png');
+        const pngBase64 = pngDataUrl.split(',')[1] || '';
+        // PNG が 2.5MB 以内なら可逆圧縮のまま返す（細かい表文字のエッジが最も鮮明になる）
+        if (pngBase64.length <= 2.5 * 1024 * 1024) {
+          return { base64: pngBase64, mimeType: 'image/png' };
+        }
+      }
+
+      const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      return { base64: jpgDataUrl.split(',')[1] || '', mimeType: 'image/jpeg' };
+    }
+
+    // 複数エリア（または複数ファイル）の抽出結果を統合し、オーバーラップ領域の重複だけを賢く 1 件へまとめる
+    function mergeExtractedEventBatches(batches) {
+      const merged = [];
+      const seenKeys = new Map();
+
+      const normTitle = (title) =>
+        String(title || '')
+          .normalize('NFKC')
+          .replace(/\u3000/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      batches.forEach((batch) => {
+        // 1 つのタイル・ファイル内での同一キー出現回数を数えることで、元データ本来の重複は保持したまま
+        // オーバーラップによる別タイル間の二重読み取りだけを確実に排除する
+        const batchCounts = new Map();
+
+        (batch || []).forEach((ev) => {
+          if (!ev || !ev.title) return;
+          const start = ev.startDate || '';
+          const end = ev.endDate || start;
+          const nTitle = normTitle(ev.title);
+          const baseKey = `${start}||${nTitle}`;
+          const occ = (batchCounts.get(baseKey) || 0) + 1;
+          batchCounts.set(baseKey, occ);
+
+          const fullKey = `${baseKey}##${occ}`;
+          if (seenKeys.has(fullKey)) {
+            const existingIdx = seenKeys.get(fullKey);
+            const existing = merged[existingIdx];
+            // 境界切れで片方が短い期間になっていた場合は、終了日が長い方・備考が詳しい方を優先して残す
+            if (end > existing.endDate) {
+              existing.endDate = end;
+            }
+            if (!existing.description && ev.description) {
+              existing.description = ev.description;
+            }
+            return;
+          }
+
+          seenKeys.set(fullKey, merged.length);
+          merged.push({
+            title: ev.title,
+            startDate: start,
+            endDate: end,
+            isAllDay: ev.isAllDay !== false,
+            description: ev.description || '',
+            isDuplicate: Boolean(ev.isDuplicate),
+            note: ev.note || ''
+          });
+        });
+      });
+
+      // 日付順に並び替えて確認しやすくする（同日の場合は登場順を維持）
+      merged.sort((a, b) => (a.startDate || '').localeCompare(b.startDate || ''));
+
+      // 同一ファイル内の重複フラグ（startDate + normTitle が 2 件以上）を正しく再計算する
+      const totalCounts = new Map();
+      merged.forEach((ev) => {
+        const k = `${ev.startDate}||${normTitle(ev.title)}`;
+        totalCounts.set(k, (totalCounts.get(k) || 0) + 1);
+      });
+      merged.forEach((ev) => {
+        const k = `${ev.startDate}||${normTitle(ev.title)}`;
+        const isDup = (totalCounts.get(k) || 0) > 1;
+        ev.isDuplicate = isDup;
+        if (isDup && !ev.note) {
+          ev.note = `アップロードデータ内に同じ予定「${ev.title}」(${ev.startDate}) が重複しています`;
+        } else if (!isDup) {
+          ev.isDuplicate = false;
+          ev.note = ev.description || '';
+        }
+      });
+
+      return merged;
+    }
+
     // 登録完了後にテーブル・入力ファイル・検索欄・内部データ（eventsData）を空にして初期画面へ戻す関数
     function resetToInitialScreen() {
       closeDeleteConfirmModal();
       showNormalEvents = false;
       eventsData = [];
+      selectedInputFiles = [];
+      lastSourceFileLabel = '';
+      setSelectedFiles([]);
       document.getElementById('eventSearchInput').value = '';
       document.getElementById('eventTableBody').innerHTML = '';
       document.getElementById('resultSection').classList.add('hidden');

@@ -155,10 +155,12 @@ function importCalendarEvents(payload) {
 
     // Data URL 形式（"data:...;base64,XXXX"）が来た場合でも純粋な Base64 部分だけを取り出す
     const cleanBase64 = extractPureBase64(payload.fileBase64);
-    if (!providedEvents && !cleanBase64) {
+    const rawTextContent = typeof payload.textContent === 'string' ? payload.textContent.trim() : '';
+
+    if (!providedEvents && !cleanBase64 && !rawTextContent) {
       return buildErrorResponse(
         'ファイルデータが見つかりませんでした。ファイルを選択して再度お試しください。',
-        ['fileBase64 and events are empty']
+        ['fileBase64, textContent, and events are empty']
       );
     }
 
@@ -197,6 +199,8 @@ function importCalendarEvents(payload) {
           {
             fileBase64: cleanBase64,
             mimeType: resolvedMimeType,
+            fileName: fileName,
+            textContent: rawTextContent,
             modelName: resolvedModel
           },
           geminiApiKey
@@ -684,11 +688,15 @@ function formatYmd(dateObj) {
 
 /**
  * Gemini API (gemini-3.8-flash / v1beta) を呼び出し、
- * ファイルを解析して「予定配列」を抽出し、あわせて CSV 文字列を生成する
+ * あらゆる形式の入力ファイル（画像・PDF・Excel・CSV・Word・テキスト等）から
+ * 毎回一貫した「予定配列」を抽出し、あわせて CSV 文字列を生成する
  *
  * @param {Object} inputData - 入力ファイルデータ
- * @param {string} inputData.fileBase64 - Base64 エンコード済みファイル本体
- * @param {string} inputData.mimeType - ファイルの MIME タイプ
+ * @param {string} [inputData.fileBase64] - Base64 エンコード済みファイル本体
+ * @param {string} [inputData.mimeType] - ファイルの MIME タイプ
+ * @param {string} [inputData.fileName] - 元のファイル名
+ * @param {string} [inputData.textContent] - 事前抽出・デコード済みのテキスト本文
+ * @param {string} [inputData.modelName] - 使用する Gemini モデル名
  * @param {string} apiKey - スクリプトプロパティから取得した Gemini API キー
  * @returns {{ csvText: string, events: Array<Object> }} CSV 文字列と予定配列
  */
@@ -700,15 +708,19 @@ function extractEventsWithGemini(inputData, apiKey) {
     modelName +
     ':generateContent';
 
+  const resolvedInput = prepareGeminiInputParts(inputData);
   const currentYear = new Date().getFullYear();
   const prompt = [
     'あなたは学校の年間行事予定ファイルを解析するアシスタントです。',
-    '添付されたファイル（Excel/CSV/PDF/画像等）の内容を正確に読み取り、Googleカレンダー登録用の予定データ配列を抽出してください。',
+    '添付された資料（Excel/CSV/PDF/画像/文書/テキスト等）の内容を正確に読み取り、Googleカレンダー登録用の予定データ配列を抽出してください。',
     '',
     '【ルール】',
-    '- ファイル内の全シート・全月（4月〜翌年3月）・全行および全列を確認し、先頭の数件や10件程度で打ち切ったり要約・省略したりせず、具体的な日付が付いているすべての行事を1件ずつ漏らさず抽出すること。',
-    '- 【重要】表の一番下の欄（各月の最終日・31日行より下にある、具体的な日付セルと紐づいていない「・〇〇」のような箇条書きメモ・月内補足・欄外備考行）はカレンダー登録対象外のため絶対に抽出しないこと。',
-    '- 日付列に年が明記されている場合（例: "2028-04-01"）はその年をそのまま使用し、年が省略されている場合（例: "4/8"）のみ原則として ' + currentYear + ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
+    '- 資料内の全シート・全ページ・全月（4月〜翌年3月）・全行および全列を隅々まで順番に確認すること。**予定が 100 件〜200 件以上ある場合でも、先頭の数件や代表的な数件だけで打ち切ったり要約・省略したりせず、具体的な日付が付いているすべての行事を 1 件ずつ漏らさず出力すること。**',
+    '- 【重要】表の一番下の欄（各月の最終日・31日行より下にある、具体的な日付セルと紐づいていない月内補足・欄外備考行）はカレンダー登録対象外のため抽出しないこと。',
+    '- 行事名の先頭に「・」「•」などの箇条書き記号が付いている場合は、記号を取り除いて行事名だけを title にすること（先頭に「・」を残さないこと）。',
+    '- 日付列に年が明記されている場合（例: "2028-04-01"）はその年をそのまま使用し、年が省略されている場合（例: "4/8"）のみ原則として ' +
+      currentYear +
+      ' 年度（4月〜翌年3月）として YYYY-MM-DD 形式に変換すること。',
     '- 複数日にわたる長期の予定（例: "(～7/21)"、夏休み・冬休み・春休み・定期考査・実習・研修など）は、開始日（startDate）から終了日（endDate）までの期間として正確に抽出すること。2か月以上にわたり終了月が開始月より小さい場合（例: 11月〜翌年1月、12月〜翌年1月）も、年をまたいで翌年の endDate として抽出すること。',
     '- 「休館」や「前期試験」など、連続する複数日に同じ行事名が並んでいる場合は、1日ずつの別予定ではなく連続した1つの期間予定（startDate〜endDate）としてまとめて抽出すること。',
     '- 【重要】「情報技術者 科目A免除(1/2)」のように括弧内に「～」「〜」「-」などの期間記号が付いていない「(数字/数字)」表記は、日付（1月2日など）ではなく「回数（例: 全2回中の1回目）」として扱い、title にそのまま残してその行の日付だけの単日予定（startDate = endDate）として抽出すること。「(～5/26)」のように「～」「〜」等が付いている場合だけを終了日（期間）として扱うこと。',
@@ -727,79 +739,66 @@ function extractEventsWithGemini(inputData, apiKey) {
     ']'
   ].join('\n');
 
-  const requestBody = {
-    contents: [
-      {
-        parts: [
-          // ブラウザ側で文字化けしやすい Excel パースを行わず、ファイルのバイナリを inlineData として直接渡す
-          {
-            inlineData: {
-              mimeType: inputData.mimeType,
-              data: inputData.fileBase64
-            }
-          },
-          { text: prompt }
-        ]
+  const parts = resolvedInput.parts.concat([{ text: prompt }]);
+
+  // 毎回同じ件数・同じ内容で抽出できるよう temperature: 0 と seed: 42 で出力のブレを抑えます
+  const generationConfig = {
+    // AI の挨拶文などを防ぎ、プログラムで確実に読める JSON だけを返させる設定
+    responseMimeType: 'application/json',
+    // ランダム性を抑え、同じファイルを何度読み込んでも同じ結果になるようにする
+    temperature: 0,
+    seed: 42,
+    // 164件超の大量予定でも出力途中で切れないよう上限を大きく確保する
+    maxOutputTokens: 65536,
+    // スキーマ（配列と各プロパティの型）を強制し、カンマ抜けや引用符崩れによる JSON パースエラーを防ぐ
+    responseSchema: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          startDate: { type: 'STRING' },
+          endDate: { type: 'STRING' },
+          isAllDay: { type: 'BOOLEAN' },
+          description: { type: 'STRING' }
+        },
+        required: ['title', 'startDate', 'endDate']
       }
-    ],
-    generationConfig: Object.assign(
-      {
-        // AI の挨拶文などを防ぎ、プログラムで確実に読める JSON だけを返させる設定
-        responseMimeType: 'application/json',
-        // スキーマ（配列と各プロパティの型）を強制し、カンマ抜けや引用符崩れによる JSON パースエラーを防ぐ
-        responseSchema: {
-          type: 'ARRAY',
-          items: {
-            type: 'OBJECT',
-            properties: {
-              title: { type: 'STRING' },
-              startDate: { type: 'STRING' },
-              endDate: { type: 'STRING' },
-              isAllDay: { type: 'BOOLEAN' },
-              description: { type: 'STRING' }
-            },
-            required: ['title', 'startDate', 'endDate']
-          }
-        }
-      },
-      modelName.indexOf('3.8') !== -1
-        ? {
-            thinkingConfig: {
-              // gemini-3.8-flash は minimal 非対応（low / medium / high のみ対応）のため最も軽量な low を指定
-              thinkingLevel: 'low'
-            }
-          }
-        : {}
-    )
+    }
+  };
+
+  if (resolvedInput.hasBinaryMedia) {
+    generationConfig.mediaResolution = 'MEDIA_RESOLUTION_HIGH';
+  }
+
+  if (modelName.indexOf('3.') !== -1) {
+    generationConfig.thinkingConfig = {
+      // 画像・PDF は最高精度で読み取るため high、テキスト時は漏れ防止のため medium を指定する
+      thinkingLevel: resolvedInput.hasBinaryMedia ? 'high' : 'medium'
+    };
+  }
+
+  const requestBody = {
+    contents: [{ parts: parts }],
+    generationConfig: generationConfig
   };
 
   // JSON の形式崩れが起きた場合も 1 回だけ自動で再解析できるよう、最大 2 回まで試行する
   const maxJsonAttempts = 2;
   let result = null;
   for (let jsonAttempt = 0; jsonAttempt < maxJsonAttempts; jsonAttempt++) {
-    // HTTP 503 などの一時混雑に対応したリトライ付きでリクエスト送信
-    const responseText = fetchGeminiWithRetry(url, {
-      method: 'post',
-      contentType: 'application/json',
-      // API キーを URL ではなくヘッダーで送ることで、ログ等へのキー露出を防ぐ
-      headers: { 'x-goog-api-key': apiKey },
-      payload: JSON.stringify(requestBody),
-      muteHttpExceptions: true
-    });
+    // モデル固有オプションが未対応だった場合のフォールバックも含めてリクエスト送信する
+    const responseText = sendGeminiGenerateContentRequest(url, apiKey, requestBody);
 
     // Gemini API のレスポンス JSON から生成テキスト部分を取り出す
     const parsedApiRes = JSON.parse(responseText);
     const candidate = parsedApiRes && parsedApiRes.candidates && parsedApiRes.candidates[0];
     const finishReason = candidate && candidate.finishReason;
-    const aiText =
-      candidate &&
-      candidate.content &&
-      candidate.content.parts &&
-      candidate.content.parts[0] &&
-      candidate.content.parts[0].text;
+    const aiText = extractTextFromGeminiCandidate(candidate);
 
     if (!aiText) {
-      throw new Error('Gemini API から有効なテキストが返却されませんでした。');
+      const reasonDetail = finishReason ? '（終了理由: ' + finishReason + '）' : '';
+      throw new Error('Gemini API から有効なテキストが返却されませんでした' + reasonDetail + '。');
     }
 
     // 出力上限で途中切れしている場合は再試行しても同じ結果になりやすいため、原因が分かるメッセージで案内する
@@ -820,7 +819,7 @@ function extractEventsWithGemini(inputData, apiKey) {
         continue;
       }
       throw new Error(
-        'AI の解析結果（JSON形式）の読み取りに失敗しました。もう一度「解析を実行」をお試しください。（詳細: ' +
+        'AI の解析結果（JSON形式）の読み取りに失敗しました。もう一度「読み込みを実行」をお試しください。（詳細: ' +
           parseErr.message +
           '）'
       );
@@ -833,7 +832,7 @@ function extractEventsWithGemini(inputData, apiKey) {
     throw new Error('Gemini API の応答に events 配列が含まれていません。');
   }
 
-  // AI がプロンプトの除外指示をすり抜けて表最下部の「・〇〇」メモ欄を拾った場合に備え、後処理でも安全に除外する
+  // AI がプロンプトの除外指示をすり抜けて表最下部の欄外注記を拾った場合に備え、後処理でも安全に除外する
   // また、「(1/2)」など「～」の付かない回数表記を単日予定へ補正し、連続する同名の予定（休館等）は1つの期間予定に連結する
   const filteredEvents = mergeConsecutiveSameEvents(
     normalizeCountNotationEvents(filterExcludedBottomMemoEvents(rawList))
@@ -846,6 +845,758 @@ function extractEventsWithGemini(inputData, apiKey) {
         : buildCsvFromEvents(filteredEvents),
     events: filteredEvents
   };
+}
+
+/**
+ * Gemini API へリクエストを送信し、モデルが mediaResolution / thinkingConfig / seed / temperature 等に
+ * 非対応で HTTP 400 を返した場合のみ段階的にオプションを落として安全に再送信する
+ *
+ * @param {string} url - Gemini API エンドポイント URL
+ * @param {string} apiKey - Gemini API キー
+ * @param {Object} requestBody - リクエストボディ
+ * @returns {string} 成功時のレスポンス本文
+ */
+function sendGeminiGenerateContentRequest(url, apiKey, requestBody) {
+  let activeBody = requestBody;
+
+  for (let fallbackStep = 0; fallbackStep < 6; fallbackStep++) {
+    try {
+      return fetchGeminiWithRetry(url, {
+        method: 'post',
+        contentType: 'application/json',
+        // API キーを URL ではなくヘッダーで送ることで、ログ等へのキー露出を防ぐ
+        headers: { 'x-goog-api-key': apiKey },
+        payload: JSON.stringify(activeBody),
+        muteHttpExceptions: true
+      });
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      const isBadRequest = msg.indexOf('HTTP 400') !== -1;
+      if (!isBadRequest) {
+        throw err;
+      }
+
+      const nextGenConfig = Object.assign({}, activeBody.generationConfig);
+      let changed = false;
+
+      if (
+        nextGenConfig.mediaResolution &&
+        (msg.indexOf('mediaResolution') !== -1 || msg.indexOf('media_resolution') !== -1)
+      ) {
+        delete nextGenConfig.mediaResolution;
+        changed = true;
+      } else if (nextGenConfig.seed !== undefined && msg.indexOf('seed') !== -1) {
+        delete nextGenConfig.seed;
+        changed = true;
+      } else if (nextGenConfig.temperature !== undefined && msg.indexOf('temperature') !== -1) {
+        delete nextGenConfig.temperature;
+        changed = true;
+      } else if (
+        nextGenConfig.thinkingConfig &&
+        (msg.indexOf('thinkingConfig') !== -1 ||
+          msg.indexOf('thinkingLevel') !== -1 ||
+          msg.indexOf('thinking_level') !== -1 ||
+          msg.indexOf('Thinking') !== -1)
+      ) {
+        const curLevel = nextGenConfig.thinkingConfig.thinkingLevel;
+        if (curLevel === 'high') {
+          nextGenConfig.thinkingConfig = { thinkingLevel: 'medium' };
+        } else if (curLevel === 'medium') {
+          nextGenConfig.thinkingConfig = { thinkingLevel: 'low' };
+        } else {
+          delete nextGenConfig.thinkingConfig;
+        }
+        changed = true;
+      }
+
+      if (!changed) {
+        throw err;
+      }
+      activeBody = Object.assign({}, activeBody, { generationConfig: nextGenConfig });
+    }
+  }
+}
+
+/**
+ * Gemini レスポンス候補から、思考パート（thought: true）を除いた本文テキストをすべて連結して取り出す
+ * 複数パートに分割されて返された場合でも先頭だけにならず全件結合できます。
+ *
+ * @param {Object} candidate - Gemini API レスポンスの candidate オブジェクト
+ * @returns {string} 連結されたテキスト文字列
+ */
+function extractTextFromGeminiCandidate(candidate) {
+  const parts =
+    candidate && candidate.content && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+  const textChunks = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part && !part.thought && typeof part.text === 'string' && part.text) {
+      textChunks.push(part.text);
+    }
+  }
+  return textChunks.join('');
+}
+
+/**
+ * 入力データの形式（事前テキスト・Office ZIP・テキストファイル・画像・PDF）に応じて
+ * Gemini API へ渡す最適な parts 配列を組み立てる
+ *
+ * @param {Object} inputData - 入力ファイルデータ
+ * @returns {{ parts: Array<Object>, hasBinaryMedia: boolean }}
+ */
+function prepareGeminiInputParts(inputData) {
+  const parts = [];
+  let hasBinaryMedia = false;
+
+  // 1. フロント側で文字化け対策や表展開済みのテキストがある場合はテキストパートとして渡す
+  if (typeof inputData.textContent === 'string' && inputData.textContent.trim()) {
+    const label = inputData.fileName ? '【ファイル名: ' + inputData.fileName + '】\n' : '';
+    parts.push({ text: label + inputData.textContent.trim() });
+    return {
+      parts: parts,
+      hasBinaryMedia: false
+    };
+  }
+
+  // 2. Base64 ファイルデータがある場合は、可能ならサーバー側でテキスト/Office/メディアに最適展開する
+  const cleanBase64 = extractPureBase64(inputData.fileBase64);
+  if (cleanBase64) {
+    const extracted = tryExtractStructuredContentFromBase64(
+      cleanBase64,
+      inputData.mimeType || '',
+      inputData.fileName || ''
+    );
+    if (extracted && extracted.text) {
+      const fileLabel = inputData.fileName ? '【ファイル名: ' + inputData.fileName + '】\n' : '';
+      parts.push({ text: fileLabel + extracted.text });
+      return {
+        parts: parts,
+        hasBinaryMedia: false
+      };
+    }
+
+    // Excel 内に文字セルがなく画像だけが貼り付けられていた場合は、抽出した画像を解析に回す
+    if (extracted && Array.isArray(extracted.images) && extracted.images.length > 0) {
+      for (let m = 0; m < extracted.images.length; m++) {
+        parts.push({
+          inlineData: {
+            mimeType: extracted.images[m].mimeType,
+            data: extracted.images[m].base64
+          }
+        });
+      }
+      hasBinaryMedia = true;
+      return {
+        parts: parts,
+        hasBinaryMedia: hasBinaryMedia
+      };
+    }
+
+    parts.push({
+      inlineData: {
+        mimeType: inputData.mimeType || 'application/octet-stream',
+        data: cleanBase64
+      }
+    });
+    hasBinaryMedia = true;
+  }
+
+  return {
+    parts: parts,
+    hasBinaryMedia: hasBinaryMedia
+  };
+}
+
+/**
+ * Base64 データからテキスト系ファイルや ZIP ベース Office ファイル（.xlsx/.ods/.docx/.pptx）を解析し、
+ * 抽出できたテキストまたは埋め込み画像を返す（GAS 標準 API が使えない環境では安全に null を返す）
+ *
+ * @param {string} base64 - 純粋な Base64 文字列
+ * @param {string} mimeType - MIME タイプ
+ * @param {string} fileName - ファイル名
+ * @returns {{ text?: string, images?: Array<{ mimeType: string, base64: string }> } | null}
+ */
+function tryExtractStructuredContentFromBase64(base64, mimeType, fileName) {
+  if (typeof Utilities === 'undefined' || typeof Utilities.base64Decode !== 'function') {
+    return null;
+  }
+
+  try {
+    const bytes = Utilities.base64Decode(base64);
+    const lowerName = (fileName || '').toLowerCase();
+    const lowerMime = (mimeType || '').toLowerCase();
+
+    // テキスト系ファイル（CSV/TSV/TXT/HTML/ICS/XML/JSON/SVG 等）は文字コードを自動判定してテキスト化する
+    if (isTextLikeFile(lowerMime, lowerName)) {
+      const text = decodeBytesSmart(bytes);
+      return text && text.trim() ? { text: text } : null;
+    }
+
+    // ZIP 形式の Office ファイル（.xlsx / .xlsm / .ods / .docx / .pptx）は解凍して XML から全セル・本文を抽出する
+    const isZipMagic = bytes.length >= 4 && (bytes[0] & 0xff) === 0x50 && (bytes[1] & 0xff) === 0x4b;
+    if (
+      (isZipMagic || isZipOfficeFile(lowerMime, lowerName)) &&
+      typeof Utilities.unzip === 'function' &&
+      typeof Utilities.newBlob === 'function'
+    ) {
+      const blob = Utilities.newBlob(bytes, 'application/zip', fileName || 'archive.zip');
+      const unzippedBlobs = Utilities.unzip(blob);
+      const entryMap = {};
+      for (let i = 0; i < unzippedBlobs.length; i++) {
+        const entry = unzippedBlobs[i];
+        const entryName = String(entry.getName() || '').replace(/\\/g, '/');
+        entryMap[entryName] = entry;
+      }
+
+      if (entryMap['xl/workbook.xml'] || hasEntryPrefix(entryMap, 'xl/worksheets/')) {
+        return parseXlsxArchive(entryMap);
+      }
+      if (entryMap['content.xml']) {
+        const odsText = parseOdsContentXml(entryMap['content.xml'].getDataAsString('UTF-8'));
+        return odsText ? { text: odsText } : null;
+      }
+      if (entryMap['word/document.xml']) {
+        const docxText = parseDocxDocumentXml(entryMap['word/document.xml'].getDataAsString('UTF-8'));
+        return docxText ? { text: docxText } : null;
+      }
+      if (hasEntryPrefix(entryMap, 'ppt/slides/')) {
+        const pptxText = parsePptxArchive(entryMap);
+        return pptxText ? { text: pptxText } : null;
+      }
+    }
+  } catch (extractErr) {
+    if (typeof Logger !== 'undefined' && typeof Logger.log === 'function') {
+      Logger.log('サーバー側構造化テキスト抽出をスキップして通常送信します: ' + extractErr.message);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * テキストとして直接デコードすべきファイル形式かどうかを判定する
+ *
+ * @param {string} lowerMime - 小文字化した MIME タイプ
+ * @param {string} lowerName - 小文字化したファイル名
+ * @returns {boolean} テキスト系なら true
+ */
+function isTextLikeFile(lowerMime, lowerName) {
+  if (lowerMime.indexOf('text/') === 0) return true;
+  if (
+    lowerMime === 'application/json' ||
+    lowerMime === 'application/xml' ||
+    lowerMime === 'text/xml' ||
+    lowerMime === 'application/ics' ||
+    lowerMime === 'image/svg+xml'
+  ) {
+    return true;
+  }
+  return /\.(csv|tsv|txt|md|log|ics|ical|html|htm|xml|json|yaml|yml|rtf|svg)$/i.test(lowerName);
+}
+
+/**
+ * ZIP ベースの Office ファイルかどうかを判定する
+ *
+ * @param {string} lowerMime - 小文字化した MIME タイプ
+ * @param {string} lowerName - 小文字化したファイル名
+ * @returns {boolean} Office ZIP 系なら true
+ */
+function isZipOfficeFile(lowerMime, lowerName) {
+  if (/\.(xlsx|xlsm|ods|docx|pptx)$/i.test(lowerName)) return true;
+  return (
+    lowerMime.indexOf('spreadsheetml') !== -1 ||
+    lowerMime.indexOf('wordprocessingml') !== -1 ||
+    lowerMime.indexOf('presentationml') !== -1 ||
+    lowerMime.indexOf('opendocument') !== -1
+  );
+}
+
+/**
+ * 指定プレフィックスのファイルが ZIP エントリマップに存在するか確認する
+ *
+ * @param {Object} entryMap - ZIP 内ファイルパスと Blob のマップ
+ * @param {string} prefix - 検索するパスプレフィックス
+ * @returns {boolean}
+ */
+function hasEntryPrefix(entryMap, prefix) {
+  const keys = Object.keys(entryMap);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].indexOf(prefix) === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * バイト配列を UTF-8 でデコードし、文字化け（置換文字 U+FFFD）が多い場合は Shift_JIS で再デコードする
+ *
+ * @param {Array<number>} bytes - バイト配列
+ * @returns {string} デコードされた文字列
+ */
+function decodeBytesSmart(bytes) {
+  const blob = Utilities.newBlob(bytes);
+  const utf8Text = blob.getDataAsString('UTF-8');
+  // UTF-8 で読めない日本語 Shift-JIS ファイルは置換文字（\uFFFD）が混入するため自動切替する
+  if (utf8Text.indexOf('\uFFFD') !== -1) {
+    try {
+      const sjisText = blob.getDataAsString('Shift_JIS');
+      if (sjisText && sjisText.indexOf('\uFFFD') === -1) {
+        return sjisText;
+      }
+    } catch (_err) {
+      // Shift_JIS デコード非対応時は UTF-8 結果をそのまま返す
+    }
+  }
+  return utf8Text;
+}
+
+/**
+ * 解凍済みの .xlsx / .xlsm アーカイブから全シートのセル内容（日付シリアル変換済み）を抽出する
+ * 文字セルが空で埋め込み画像だけが存在する場合は、画像配列を返却して画像解析に回します。
+ *
+ * @param {Object} entryMap - ZIP 内エントリマップ
+ * @returns {{ text?: string, images?: Array<{ mimeType: string, base64: string }> } | null}
+ */
+function parseXlsxArchive(entryMap) {
+  if (typeof XmlService === 'undefined' || typeof XmlService.parse !== 'function') {
+    return null;
+  }
+
+  const sharedStrings = entryMap['xl/sharedStrings.xml']
+    ? parseXlsxSharedStrings(entryMap['xl/sharedStrings.xml'].getDataAsString('UTF-8'))
+    : [];
+  const dateStyleFlags = entryMap['xl/styles.xml']
+    ? parseXlsxDateStyles(entryMap['xl/styles.xml'].getDataAsString('UTF-8'))
+    : [];
+  const sheetEntries = resolveXlsxSheetEntries(entryMap);
+
+  const outputSections = [];
+  for (let s = 0; s < sheetEntries.length; s++) {
+    const sheetInfo = sheetEntries[s];
+    const sheetEntry = entryMap[sheetInfo.path];
+    if (!sheetEntry) continue;
+
+    const sheetText = parseXlsxWorksheetXml(
+      sheetEntry.getDataAsString('UTF-8'),
+      sharedStrings,
+      dateStyleFlags
+    );
+    if (sheetText) {
+      outputSections.push('=== シート: ' + sheetInfo.name + ' ===\n' + sheetText);
+    }
+  }
+
+  const combinedText = outputSections.join('\n\n').trim();
+  if (combinedText) {
+    return { text: combinedText };
+  }
+
+  // Excel シートにテキストがなく画像だけ貼り付けられているケースに備え、埋め込み画像を救出する
+  const mediaImages = [];
+  const entryNames = Object.keys(entryMap).sort();
+  for (let i = 0; i < entryNames.length; i++) {
+    const name = entryNames[i];
+    if (name.indexOf('xl/media/') !== 0) continue;
+    const resolvedMime = resolveMimeType('', name);
+    if (resolvedMime.indexOf('image/') === 0 && typeof Utilities.base64Encode === 'function') {
+      mediaImages.push({
+        mimeType: resolvedMime,
+        base64: Utilities.base64Encode(entryMap[name].getBytes())
+      });
+    }
+    if (mediaImages.length >= 6) break;
+  }
+
+  return mediaImages.length > 0 ? { images: mediaImages } : null;
+}
+
+/**
+ * xl/sharedStrings.xml から共有文字列の配列を取り出す
+ *
+ * @param {string} xmlText - sharedStrings.xml の文字列
+ * @returns {Array<string>}
+ */
+function parseXlsxSharedStrings(xmlText) {
+  const strings = [];
+  const doc = XmlService.parse(xmlText);
+  const root = doc.getRootElement();
+  const children = root.getChildren();
+  for (let i = 0; i < children.length; i++) {
+    if (children[i].getName() === 'si') {
+      strings.push(collectXmlTextRecursive(children[i]).replace(/\r?\n/g, ' ').trim());
+    }
+  }
+  return strings;
+}
+
+/**
+ * xl/styles.xml から各スタイル番号（cellXfs の index）が日付書式かどうかの配列を作る
+ *
+ * @param {string} xmlText - styles.xml の文字列
+ * @returns {Array<boolean>}
+ */
+function parseXlsxDateStyles(xmlText) {
+  const doc = XmlService.parse(xmlText);
+  const root = doc.getRootElement();
+  const ns = root.getNamespace();
+
+  // カスタム数値書式（numFmtId >= 164）が日付書式かどうかを調べる
+  const customDateFmtIds = {};
+  const numFmtsEl = root.getChild('numFmts', ns);
+  if (numFmtsEl) {
+    const numFmtList = numFmtsEl.getChildren();
+    for (let i = 0; i < numFmtList.length; i++) {
+      const fmtEl = numFmtList[i];
+      const idAttr = fmtEl.getAttribute('numFmtId');
+      const codeAttr = fmtEl.getAttribute('formatCode');
+      const fmtId = idAttr ? Number(idAttr.getValue()) : -1;
+      const fmtCode = codeAttr ? String(codeAttr.getValue()).toLowerCase() : '';
+      // 書式文字から引用符内テキストを除外した上で、年月日記号（y/m/d）を含むものを日付と判定する
+      const stripped = fmtCode.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '');
+      if (fmtId >= 0 && /[ymd]/.test(stripped)) {
+        customDateFmtIds[fmtId] = true;
+      }
+    }
+  }
+
+  const flags = [];
+  const cellXfsEl = root.getChild('cellXfs', ns);
+  if (cellXfsEl) {
+    const xfs = cellXfsEl.getChildren();
+    for (let j = 0; j < xfs.length; j++) {
+      const numFmtAttr = xfs[j].getAttribute('numFmtId');
+      const numFmtId = numFmtAttr ? Number(numFmtAttr.getValue()) : 0;
+      const isBuiltinDate = (numFmtId >= 14 && numFmtId <= 22) || (numFmtId >= 45 && numFmtId <= 47);
+      flags.push(Boolean(isBuiltinDate || customDateFmtIds[numFmtId]));
+    }
+  }
+  return flags;
+}
+
+/**
+ * xl/workbook.xml とリレーションからシート名と XML パス一覧を解決する
+ *
+ * @param {Object} entryMap - ZIP エントリマップ
+ * @returns {Array<{ name: string, path: string }>}
+ */
+function resolveXlsxSheetEntries(entryMap) {
+  const relTargets = {};
+  if (entryMap['xl/_rels/workbook.xml.rels']) {
+    const relDoc = XmlService.parse(entryMap['xl/_rels/workbook.xml.rels'].getDataAsString('UTF-8'));
+    const relChildren = relDoc.getRootElement().getChildren();
+    for (let i = 0; i < relChildren.length; i++) {
+      const rIdAttr = relChildren[i].getAttribute('Id');
+      const targetAttr = relChildren[i].getAttribute('Target');
+      if (rIdAttr && targetAttr) {
+        const target = String(targetAttr.getValue()).replace(/^\/+/, '');
+        relTargets[rIdAttr.getValue()] = target.indexOf('xl/') === 0 ? target : 'xl/' + target;
+      }
+    }
+  }
+
+  const sheets = [];
+  if (entryMap['xl/workbook.xml']) {
+    const wbDoc = XmlService.parse(entryMap['xl/workbook.xml'].getDataAsString('UTF-8'));
+    const wbRoot = wbDoc.getRootElement();
+    const sheetsEl = wbRoot.getChild('sheets', wbRoot.getNamespace());
+    if (sheetsEl) {
+      const sheetNodes = sheetsEl.getChildren();
+      for (let j = 0; j < sheetNodes.length; j++) {
+        const nameAttr = sheetNodes[j].getAttribute('name');
+        const name = nameAttr ? nameAttr.getValue() : 'Sheet' + (j + 1);
+        const attrs = sheetNodes[j].getAttributes();
+        let targetPath = '';
+        for (let a = 0; a < attrs.length; a++) {
+          if (attrs[a].getName() === 'id') {
+            targetPath = relTargets[attrs[a].getValue()] || '';
+            break;
+          }
+        }
+        if (!targetPath) {
+          targetPath = 'xl/worksheets/sheet' + (j + 1) + '.xml';
+        }
+        sheets.push({ name: name, path: targetPath });
+      }
+    }
+  }
+
+  if (sheets.length === 0) {
+    const keys = Object.keys(entryMap).sort();
+    for (let k = 0; k < keys.length; k++) {
+      if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(keys[k])) {
+        sheets.push({ name: 'Sheet' + (sheets.length + 1), path: keys[k] });
+      }
+    }
+  }
+  return sheets;
+}
+
+/**
+ * 1つの Excel シート XML（xl/worksheets/sheet*.xml）をタブ区切りの行テキストへ変換する
+ *
+ * @param {string} xmlText - シート XML 文字列
+ * @param {Array<string>} sharedStrings - 共有文字列配列
+ * @param {Array<boolean>} dateStyleFlags - 日付書式フラグ配列
+ * @returns {string} 整形済みテキスト
+ */
+function parseXlsxWorksheetXml(xmlText, sharedStrings, dateStyleFlags) {
+  const doc = XmlService.parse(xmlText);
+  const root = doc.getRootElement();
+  const ns = root.getNamespace();
+  const sheetDataEl = root.getChild('sheetData', ns);
+  if (!sheetDataEl) return '';
+
+  const rows = sheetDataEl.getChildren();
+  const lines = [];
+
+  for (let r = 0; r < rows.length; r++) {
+    const rowEl = rows[r];
+    const rowNumAttr = rowEl.getAttribute('r');
+    const rowNum = rowNumAttr ? rowNumAttr.getValue() : String(r + 1);
+    const cells = rowEl.getChildren();
+    const cellTokens = [];
+
+    for (let c = 0; c < cells.length; c++) {
+      const cellEl = cells[c];
+      const refAttr = cellEl.getAttribute('r');
+      const cellRef = refAttr ? refAttr.getValue() : '';
+      const typeAttr = cellEl.getAttribute('t');
+      const cellType = typeAttr ? typeAttr.getValue() : '';
+      const styleAttr = cellEl.getAttribute('s');
+      const styleIdx = styleAttr ? Number(styleAttr.getValue()) : -1;
+
+      let valueText = '';
+      if (cellType === 'inlineStr') {
+        const isEl = cellEl.getChild('is', ns);
+        valueText = isEl ? collectXmlTextRecursive(isEl) : '';
+      } else {
+        const vEl = cellEl.getChild('v', ns);
+        const rawVal = vEl ? vEl.getText() : '';
+        if (cellType === 's') {
+          const strIdx = Number(rawVal);
+          valueText = !isNaN(strIdx) && sharedStrings[strIdx] !== undefined ? sharedStrings[strIdx] : '';
+        } else if (cellType === 'b') {
+          valueText = rawVal === '1' ? 'TRUE' : 'FALSE';
+        } else if (rawVal !== '' && !cellType && styleIdx >= 0 && dateStyleFlags[styleIdx]) {
+          // 日付書式が設定された数値シリアル値は、AI が確実に読める YYYY-MM-DD へ変換する
+          const serial = Number(rawVal);
+          valueText = !isNaN(serial) ? excelSerialToYmd(serial) || rawVal : rawVal;
+        } else {
+          valueText = rawVal;
+        }
+      }
+
+      const cleaned = String(valueText || '')
+        .replace(/\r?\n/g, ' / ')
+        .replace(/\t/g, ' ')
+        .trim();
+      if (cleaned) {
+        // セル座標（例: A5:入学式）を添えることで、結合セルや横並びカレンダーの列位置をAIが正確に把握できるようにする
+        cellTokens.push((cellRef ? cellRef + ':' : '') + cleaned);
+      }
+    }
+
+    if (cellTokens.length > 0) {
+      lines.push('行' + rowNum + ': ' + cellTokens.join(' | '));
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Excel の日付シリアル値（1900年1月1日基準）を "YYYY-MM-DD" 文字列に変換する
+ *
+ * @param {number} serial - Excel 日付シリアル値
+ * @returns {string} YYYY-MM-DD 文字列（妥当範囲外は空文字）
+ */
+function excelSerialToYmd(serial) {
+  if (typeof serial !== 'number' || isNaN(serial) || serial < 1 || serial > 100000) {
+    return '';
+  }
+  // Excel は 1900年2月29日（シリアル60）が存在するバグ仕様を持つため、60未満は1日補正する
+  const adjustedDays = Math.floor(serial) + (serial < 60 ? 1 : 0);
+  const utcMs = Date.UTC(1899, 11, 30) + adjustedDays * 86400000;
+  const d = new Date(utcMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * OpenDocument スプレッドシート（.ods）の content.xml からシートと行テキストを抽出する
+ *
+ * @param {string} xmlText - content.xml 文字列
+ * @returns {string} 抽出された表テキスト
+ */
+function parseOdsContentXml(xmlText) {
+  if (typeof XmlService === 'undefined' || typeof XmlService.parse !== 'function') {
+    return '';
+  }
+  const doc = XmlService.parse(xmlText);
+  const tables = collectElementsByLocalName(doc.getRootElement(), 'table');
+  const sections = [];
+
+  for (let t = 0; t < tables.length; t++) {
+    const tableEl = tables[t];
+    const nameAttr = findAttributeByLocalName(tableEl, 'name');
+    const tableName = nameAttr ? nameAttr.getValue() : 'Sheet' + (t + 1);
+    const rows = collectDirectChildrenByLocalName(tableEl, 'table-row');
+    const lines = [];
+
+    for (let r = 0; r < rows.length; r++) {
+      const cells = collectDirectChildrenByLocalName(rows[r], 'table-cell');
+      const cols = [];
+      for (let c = 0; c < cells.length; c++) {
+        const text = collectXmlTextRecursive(cells[c]).replace(/\s+/g, ' ').trim();
+        const dateAttr = findAttributeByLocalName(cells[c], 'date-value');
+        const cellVal = dateAttr && !text ? String(dateAttr.getValue()).slice(0, 10) : text;
+        if (cellVal) {
+          cols.push(cellVal);
+        }
+      }
+      if (cols.length > 0) {
+        lines.push('行' + (r + 1) + ': ' + cols.join(' | '));
+      }
+    }
+
+    if (lines.length > 0) {
+      sections.push('=== シート: ' + tableName + ' ===\n' + lines.join('\n'));
+    }
+  }
+  return sections.join('\n\n');
+}
+
+/**
+ * Word 文書（.docx）の word/document.xml から段落・テーブルテキストを抽出する
+ *
+ * @param {string} xmlText - document.xml 文字列
+ * @returns {string} 抽出テキスト
+ */
+function parseDocxDocumentXml(xmlText) {
+  if (typeof XmlService === 'undefined' || typeof XmlService.parse !== 'function') {
+    return '';
+  }
+  const doc = XmlService.parse(xmlText);
+  const paragraphs = collectElementsByLocalName(doc.getRootElement(), 'p');
+  const lines = [];
+  for (let i = 0; i < paragraphs.length; i++) {
+    const text = collectXmlTextRecursive(paragraphs[i]).replace(/\s+/g, ' ').trim();
+    if (text) {
+      lines.push(text);
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * PowerPoint（.pptx）の各スライド XML からスライド番号順にテキストを抽出する
+ *
+ * @param {Object} entryMap - ZIP エントリマップ
+ * @returns {string} スライドごとの抽出テキスト
+ */
+function parsePptxArchive(entryMap) {
+  if (typeof XmlService === 'undefined' || typeof XmlService.parse !== 'function') {
+    return '';
+  }
+  const slideNames = Object.keys(entryMap)
+    .filter(function (name) {
+      return /^ppt\/slides\/slide\d+\.xml$/i.test(name);
+    })
+    .sort(function (a, b) {
+      const na = Number((/\d+/.exec(a) || [0])[0]);
+      const nb = Number((/\d+/.exec(b) || [0])[0]);
+      return na - nb;
+    });
+
+  const sections = [];
+  for (let i = 0; i < slideNames.length; i++) {
+    const doc = XmlService.parse(entryMap[slideNames[i]].getDataAsString('UTF-8'));
+    const paras = collectElementsByLocalName(doc.getRootElement(), 'p');
+    const lines = [];
+    for (let p = 0; p < paras.length; p++) {
+      const txt = collectXmlTextRecursive(paras[p]).replace(/\s+/g, ' ').trim();
+      if (txt) lines.push(txt);
+    }
+    if (lines.length > 0) {
+      sections.push('=== スライド ' + (i + 1) + ' ===\n' + lines.join('\n'));
+    }
+  }
+  return sections.join('\n\n');
+}
+
+/**
+ * XML 要素配下のすべてのテキストノードを再帰的に連結する
+ *
+ * @param {GoogleAppsScript.XML_Service.Element} element - XML 要素
+ * @returns {string}
+ */
+function collectXmlTextRecursive(element) {
+  if (!element) return '';
+  let out = element.getText() || '';
+  const children = element.getChildren();
+  for (let i = 0; i < children.length; i++) {
+    out += collectXmlTextRecursive(children[i]);
+  }
+  return out;
+}
+
+/**
+ * XML 要素ツリーから指定したローカル名の要素を再帰的にすべて収集する
+ *
+ * @param {GoogleAppsScript.XML_Service.Element} element - 探索起点の XML 要素
+ * @param {string} localName - 探す要素名
+ * @returns {Array<GoogleAppsScript.XML_Service.Element>}
+ */
+function collectElementsByLocalName(element, localName) {
+  const matched = [];
+  if (!element) return matched;
+  if (element.getName() === localName) {
+    matched.push(element);
+  }
+  const children = element.getChildren();
+  for (let i = 0; i < children.length; i++) {
+    const sub = collectElementsByLocalName(children[i], localName);
+    for (let j = 0; j < sub.length; j++) {
+      matched.push(sub[j]);
+    }
+  }
+  return matched;
+}
+
+/**
+ * XML 要素の直下の子要素から指定ローカル名に一致するものを返す
+ *
+ * @param {GoogleAppsScript.XML_Service.Element} element - 親要素
+ * @param {string} localName - 探す子要素名
+ * @returns {Array<GoogleAppsScript.XML_Service.Element>}
+ */
+function collectDirectChildrenByLocalName(element, localName) {
+  const matched = [];
+  const children = element.getChildren();
+  for (let i = 0; i < children.length; i++) {
+    if (children[i].getName() === localName) {
+      matched.push(children[i]);
+    }
+  }
+  return matched;
+}
+
+/**
+ * XML 要素の属性から名前空間に依存せずローカル名で属性を検索する
+ *
+ * @param {GoogleAppsScript.XML_Service.Element} element - XML 要素
+ * @param {string} localName - 属性名
+ * @returns {GoogleAppsScript.XML_Service.Attribute | null}
+ */
+function findAttributeByLocalName(element, localName) {
+  const attrs = element.getAttributes();
+  for (let i = 0; i < attrs.length; i++) {
+    if (attrs[i].getName() === localName) {
+      return attrs[i];
+    }
+  }
+  return null;
 }
 
 /**
@@ -975,20 +1726,32 @@ function normalizeCountNotationEvents(events) {
 }
 
 /**
- * 表最下部の欄外メモ（「・」や「※」から始まる日付未定の箇条書き行）が
- * AI の抽出結果に紛れ込んだ場合に取り除く補助フィルタ
+ * 表最下部の欄外注記（※から始まる日付未定メモ）が AI の抽出結果に紛れ込んだ場合に取り除く補助フィルタ
+ * また、正規行事名の先頭に「・」「•」が付いてしまった場合は予定を消さずに先頭記号だけを除去して救済します。
  *
  * @param {Array<Object>} events - AI が抽出した予定配列
- * @returns {Array<Object>} 欄外メモを除外した予定配列
+ * @returns {Array<Object>} 欄外注記を除外・整形した予定配列
  */
 function filterExcludedBottomMemoEvents(events) {
-  return (events || []).filter(function (ev) {
-    if (!ev || typeof ev.title !== 'string') return false;
+  const cleaned = [];
+  for (let i = 0; i < (events || []).length; i++) {
+    const ev = events[i];
+    if (!ev || typeof ev.title !== 'string') continue;
     const trimmedTitle = ev.title.trim();
-    if (!trimmedTitle) return false;
-    // 日付と紐づくセル内の行事は先頭に「・」が付かないため、先頭箇条書き記号は欄外メモとみなして除外する
-    return !/^[・•※]/.test(trimmedTitle);
-  });
+    if (!trimmedTitle) continue;
+    // 「※」で始まる行は欄外注記とみなして除外する
+    if (/^※/.test(trimmedTitle)) continue;
+
+    // 箇条書き記号「・」「•」が先頭に残っていても正規行事の可能性が高いため、記号だけ外して残す
+    const normalizedTitle = trimmedTitle.replace(/^[・•\s]+/, '').trim();
+    if (!normalizedTitle) continue;
+    if (normalizedTitle !== ev.title) {
+      cleaned.push(Object.assign({}, ev, { title: normalizedTitle }));
+    } else {
+      cleaned.push(ev);
+    }
+  }
+  return cleaned;
 }
 
 /**
@@ -1082,7 +1845,7 @@ function extractPureBase64(rawBase64) {
  */
 function resolveMimeType(mimeType, fileName) {
   const lowerName = (fileName || '').toLowerCase();
-  if (lowerName.endsWith('.xlsx')) {
+  if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xlsm')) {
     return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   }
   if (lowerName.endsWith('.xls')) {
@@ -1091,11 +1854,37 @@ function resolveMimeType(mimeType, fileName) {
   if (lowerName.endsWith('.ods')) {
     return 'application/vnd.oasis.opendocument.spreadsheet';
   }
+  if (lowerName.endsWith('.docx')) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (lowerName.endsWith('.doc')) {
+    return 'application/msword';
+  }
+  if (lowerName.endsWith('.pptx')) {
+    return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
   if (lowerName.endsWith('.csv')) {
     return 'text/csv';
   }
-  if (lowerName.endsWith('.tsv') || lowerName.endsWith('.txt')) {
+  if (
+    lowerName.endsWith('.tsv') ||
+    lowerName.endsWith('.txt') ||
+    lowerName.endsWith('.md') ||
+    lowerName.endsWith('.log')
+  ) {
     return 'text/plain';
+  }
+  if (lowerName.endsWith('.ics') || lowerName.endsWith('.ical')) {
+    return 'text/calendar';
+  }
+  if (lowerName.endsWith('.html') || lowerName.endsWith('.htm')) {
+    return 'text/html';
+  }
+  if (lowerName.endsWith('.xml')) {
+    return 'application/xml';
+  }
+  if (lowerName.endsWith('.json')) {
+    return 'application/json';
   }
   if (lowerName.endsWith('.pdf')) {
     return 'application/pdf';
@@ -1109,10 +1898,28 @@ function resolveMimeType(mimeType, fileName) {
   if (lowerName.endsWith('.webp')) {
     return 'image/webp';
   }
+  if (lowerName.endsWith('.gif')) {
+    return 'image/gif';
+  }
+  if (lowerName.endsWith('.bmp')) {
+    return 'image/bmp';
+  }
+  if (lowerName.endsWith('.heic')) {
+    return 'image/heic';
+  }
+  if (lowerName.endsWith('.heif')) {
+    return 'image/heif';
+  }
+  if (lowerName.endsWith('.tif') || lowerName.endsWith('.tiff')) {
+    return 'image/tiff';
+  }
+  if (lowerName.endsWith('.svg')) {
+    return 'image/svg+xml';
+  }
   if (typeof mimeType === 'string' && mimeType.trim() && mimeType !== 'application/octet-stream') {
     return mimeType.trim();
   }
-  return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  return 'application/octet-stream';
 }
 
 /**
@@ -1149,10 +1956,18 @@ function buildCsvFromEvents(events) {
  */
 function parseYmdDate(dateStr) {
   if (typeof dateStr !== 'string') return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  // "2026-04-08" だけでなく "2026-4-8" / "2026/4/8" / "2026年4月8日" の表記揺れも救済する
+  const match = /^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/.exec(dateStr.trim());
   if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
   // JavaScript の月は 0 始まり（0 = 1月, 3 = 4月）のため、数値から 1 を引く
-  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const dateObj = new Date(y, m - 1, d);
+  if (dateObj.getFullYear() !== y || dateObj.getMonth() !== m - 1 || dateObj.getDate() !== d) {
+    return null;
+  }
+  return dateObj;
 }
 
 /**
